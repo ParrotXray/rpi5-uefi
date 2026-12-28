@@ -120,6 +120,8 @@ The included DTB is meant for the RPi downstream 6.1.y kernel.
 ## Building
 This process assumes a Linux machine. On Windows, use WSL.
 
+Use a distro with GCC 14 or older, such as Ubuntu 24.04. The build tools of this version of EDK2 do not compile with GCC 15.
+
 1. Install required packages:
 
    For Ubuntu/Debian:
