@@ -151,6 +151,13 @@ Ubuntu 24.04 (GCC 13) is known to work. The build tools of this version of EDK2 
 
 If you get build errors, it is very likely that you're still missing some dependencies. The list of packages above is not complete and depending on the distro you may need to install additional ones. In most cases, looking up the error messages on the internet will point you at the right packages.
 
+### Disk image
+`make-image.sh` packs the firmware into a disk image that can be written to an SD card or USB drive, for example with Raspberry Pi Imager or balenaEtcher. **This erases the drive.** It takes a directory with `RPI_EFI.fd`, `config.txt` and both device trees, like an extracted archive from the releases:
+```bash
+./make-image.sh <directory> rpi5-uefi.img
+```
+It needs the `dosfstools`, `fdisk` and `mtools` packages. The `Test image` workflow does the same on GitHub, and uploads the images as artifacts of the run, without creating a release.
+
 ## Licenses
 Most files are licensed under the default EDK2 license, [BSD-2-Clause-Patent](https://github.com/tianocore/edk2/blob/master/License.txt).
 

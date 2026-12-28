@@ -1,0 +1,52 @@
+# Build disk images that can be written to an SD card or USB drive for testing.
+# They are only uploaded as artifacts of the run. No release is created.
+name: Test image
+on:
+  push:
+    paths-ignore:
+      - '**.md'
+    branches:
+      - rpi5-d0-support
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  image:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        CONFIGURATION: [Debug, Release]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && \
+          sudo apt-get install -y dosfstools fdisk mtools
+
+      - name: Get version tag
+        id: get_version_tag
+        run: echo "version=$(git describe --tags --always)" >> $GITHUB_OUTPUT
+
+      - name: Download firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: RPi5_UEFI_${{ matrix.CONFIGURATION }}_${{ steps.get_version_tag.outputs.version }}
+          path: firmware
+
+      - name: Create image
+        run: ./make-image.sh firmware RPi5_UEFI_${{ matrix.CONFIGURATION }}_${{ steps.get_version_tag.outputs.version }}.img
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: RPi5_UEFI_${{ matrix.CONFIGURATION }}_${{ steps.get_version_tag.outputs.version }}_SD_image
+          path: '*.img'
+          if-no-files-found: error
