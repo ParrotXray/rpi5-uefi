@@ -1,0 +1,797 @@
+From fe52249f22f233b5571faf97eb07028992a9f893 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 02:15:52 +0000
+Subject: [PATCH 1/2] MdeModulePkg: support wide characters and language
+ changes in the menus
+
+Chinese and Japanese characters take two columns on the screen. The display
+engine asked the console for them with a text attribute that ConSplitterDxe
+and GraphicsConsoleDxe reject, so half of each string was overwritten by the
+padding after it. Keep the WIDE_CHAR directive in the strings instead, which
+GraphicsConsoleDxe supports, and skip it in TerminalDxe.
+
+These languages don't have spaces between words, so allow line breaks next to
+wide characters. Use the width of the options for the size of pop-ups.
+
+Some strings were read or copied only once, in the language used at that time.
+Update them when the language is changed, so that it doesn't need a reset.
+
+There is no change with only narrow characters.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01637Dg6UwDvVRehiofm12hX
+---
+ MdeModulePkg/Application/UiApp/FrontPage.h    |  10 +
+ .../UiApp/FrontPageCustomizedUiSupport.c      |   8 +
+ .../CustomizedDisplayLib.c                    |   2 +
+ .../CustomizedDisplayLib.inf                  |   1 +
+ .../CustomizedDisplayLibInternal.c            |  62 +++--
+ .../CustomizedDisplayLibInternal.h            |  10 +
+ .../DeviceManagerUiLib/DeviceManager.c        |  79 ++++--
+ .../Universal/Console/TerminalDxe/Terminal.h  |   1 +
+ .../Console/TerminalDxe/TerminalConOut.c      |   7 +
+ .../DisplayEngineDxe/DisplayEngineDxe.inf     |   1 +
+ .../Universal/DisplayEngineDxe/FormDisplay.c  | 261 ++++++++++++++++--
+ .../Universal/DisplayEngineDxe/FormDisplay.h  |   1 +
+ .../Universal/DisplayEngineDxe/InputHandler.c |   4 +-
+ 13 files changed, 390 insertions(+), 57 deletions(-)
+
+diff --git a/MdeModulePkg/Application/UiApp/FrontPage.h b/MdeModulePkg/Application/UiApp/FrontPage.h
+index efabc9e..a63bcd5 100644
+--- a/MdeModulePkg/Application/UiApp/FrontPage.h
++++ b/MdeModulePkg/Application/UiApp/FrontPage.h
+@@ -193,6 +193,16 @@ UiEntry (
+   IN BOOLEAN  ConnectAllHappened
+   );
+ 
++/**
++
++  Update the menus in the front page.
++
++**/
++VOID
++UpdateFrontPageForm (
++  VOID
++  );
++
+ /**
+   Extract device path for given HII handle and class guid.
+ 
+diff --git a/MdeModulePkg/Application/UiApp/FrontPageCustomizedUiSupport.c b/MdeModulePkg/Application/UiApp/FrontPageCustomizedUiSupport.c
+index 8bc7883..117c924 100644
+--- a/MdeModulePkg/Application/UiApp/FrontPageCustomizedUiSupport.c
++++ b/MdeModulePkg/Application/UiApp/FrontPageCustomizedUiSupport.c
+@@ -24,6 +24,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include <Library/UefiHiiServicesLib.h>
+ #include <Library/DevicePathLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
++#include "FrontPage.h"
+ #include "FrontPageCustomizedUiSupport.h"
+ 
+ //
+@@ -225,6 +226,13 @@ UiSupportLibCallbackHandler (
+ 
+       case FRONT_PAGE_KEY_LANGUAGE:
+         *Status = LanguageChangeHandler (Value);
++        if (!EFI_ERROR (*Status)) {
++          //
++          // The titles of the other forms were copied in the previous language.
++          //
++          UpdateFrontPageForm ();
++        }
++
+         break;
+ 
+       case FRONT_PAGE_KEY_RESET:
+diff --git a/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLib.c b/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLib.c
+index b3da13d..3bb7846 100644
+--- a/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLib.c
++++ b/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLib.c
+@@ -69,6 +69,8 @@ DisplayPageFrame (
+     return Status;
+   }
+ 
++  RefreshLibStrings ();
++
+   gClassOfVfr = FORMSET_CLASS_PLATFORM_SETUP;
+ 
+   ProcessExternedOpcode (FormData);
+diff --git a/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLib.inf b/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLib.inf
+index 45fbdaf..528caa8 100644
+--- a/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLib.inf
++++ b/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLib.inf
+@@ -44,6 +44,7 @@
+   DebugLib
+   PrintLib
+   HiiLib
++  UefiLib
+   DevicePathLib
+   PcdLib
+ 
+diff --git a/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLibInternal.c b/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLibInternal.c
+index 58130d9..df0a4bb 100644
+--- a/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLibInternal.c
++++ b/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLibInternal.c
+@@ -12,6 +12,7 @@ EFI_SCREEN_DESCRIPTOR  gScreenDimensions;
+ CHAR16                 *mLibUnknownString;
+ extern EFI_HII_HANDLE  mCDLStringPackHandle;
+ CHAR16                 *mSpaceBuffer;
++CHAR8                  *mLibLanguage;     ///< The PlatformLang that the strings were read with.
+ #define SPACE_BUFFER_SIZE  1000
+ 
+ //
+@@ -713,6 +714,7 @@ InitializeLibStrings (
+   )
+ {
+   mLibUnknownString = L"!";
++  GetEfiGlobalVariable2 (L"PlatformLang", (VOID **)&mLibLanguage, NULL);
+ 
+   gEnterString       = LibGetToken (STRING_TOKEN (ENTER_STRING), mCDLStringPackHandle);
+   gEnterCommitString = LibGetToken (STRING_TOKEN (ENTER_COMMIT_STRING), mCDLStringPackHandle);
+@@ -777,6 +779,35 @@ FreeLibStrings (
+   FreePool (gInputErrorMessage);
+ 
+   FreePool (mSpaceBuffer);
++
++  if (mLibLanguage != NULL) {
++    FreePool (mLibLanguage);
++  }
++}
++
++/**
++  Read the HII strings again if the language was changed.
++
++**/
++VOID
++RefreshLibStrings (
++  VOID
++  )
++{
++  CHAR8    *Language;
++  BOOLEAN  Changed;
++
++  GetEfiGlobalVariable2 (L"PlatformLang", (VOID **)&Language, NULL);
++  if (Language == NULL) {
++    return;
++  }
++
++  Changed = (BOOLEAN)((mLibLanguage == NULL) || (AsciiStrCmp (Language, mLibLanguage) != 0));
++  FreePool (Language);
++  if (Changed) {
++    FreeLibStrings ();
++    InitializeLibStrings ();
++  }
+ }
+ 
+ /**
+@@ -845,7 +876,7 @@ LibSetUnicodeMem (
+   @param Fmt             The format string.
+   @param Args            The additional argument for the variables in the format string.
+ 
+-  @return Number of Unicode character printed.
++  @return Number of columns that the string takes on the screen.
+ 
+ **/
+ UINTN
+@@ -863,7 +894,6 @@ PrintInternal (
+   UINTN   Index;
+   UINTN   PreviousIndex;
+   UINTN   Count;
+-  UINTN   TotalCount;
+   UINTN   PrintWidth;
+   UINTN   CharWidth;
+ 
+@@ -888,7 +918,6 @@ PrintInternal (
+   Index         = 0;
+   PreviousIndex = 0;
+   Count         = 0;
+-  TotalCount    = 0;
+   PrintWidth    = 0;
+   CharWidth     = 1;
+ 
+@@ -904,10 +933,9 @@ PrintInternal (
+     //
+     // Print this out, we are about to switch widths
+     //
+-    Out->OutputString (Out, &BackupBuffer[PreviousIndex]);
++    Out->OutputString (Out, &BackupBuffer[(CharWidth == 2) ? PreviousIndex - 1 : PreviousIndex]);
+     Count       = StrLen (&BackupBuffer[PreviousIndex]);
+     PrintWidth += Count * CharWidth;
+-    TotalCount += Count;
+ 
+     //
+     // Preserve the current index + 1, since this is where we will start printing from next
+@@ -915,22 +943,15 @@ PrintInternal (
+     PreviousIndex = Index + 1;
+ 
+     //
+-    // We are at a narrow or wide character directive.  Set attributes and strip it and print it
++    // We are at a narrow or wide character directive.  The consoles go back to narrow
++    // characters after each string, and SetAttribute() does not support wide ones, so
++    // the directive has to be in each string that is printed with wide characters.
+     //
+     if (Buffer[Index] == NARROW_CHAR) {
+-      //
+-      // Preserve bits 0 - 6 and zero out the rest
+-      //
+-      Out->Mode->Attribute = Out->Mode->Attribute & 0x7f;
+-      Out->SetAttribute (Out, Out->Mode->Attribute);
+       CharWidth = 1;
+     } else {
+-      //
+-      // Must be wide, set bit 7 ON
+-      //
+-      Out->Mode->Attribute = Out->Mode->Attribute | EFI_WIDE_ATTRIBUTE;
+-      Out->SetAttribute (Out, Out->Mode->Attribute);
+-      CharWidth = 2;
++      BackupBuffer[Index] = WIDE_CHAR;
++      CharWidth           = 2;
+     }
+ 
+     Index++;
+@@ -939,19 +960,16 @@ PrintInternal (
+   //
+   // We hit the end of the string - print it
+   //
+-  Out->OutputString (Out, &BackupBuffer[PreviousIndex]);
++  Out->OutputString (Out, &BackupBuffer[(CharWidth == 2) ? PreviousIndex - 1 : PreviousIndex]);
+   Count       = StrLen (&BackupBuffer[PreviousIndex]);
+   PrintWidth += Count * CharWidth;
+-  TotalCount += Count;
+   if (PrintWidth < Width) {
+-    Out->Mode->Attribute = Out->Mode->Attribute & 0x7f;
+-    Out->SetAttribute (Out, Out->Mode->Attribute);
+     Out->OutputString (Out, &mSpaceBuffer[SPACE_BUFFER_SIZE - Width + PrintWidth]);
+   }
+ 
+   FreePool (Buffer);
+   FreePool (BackupBuffer);
+-  return TotalCount;
++  return PrintWidth;
+ }
+ 
+ /**
+diff --git a/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLibInternal.h b/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLibInternal.h
+index 01213cb..885dea8 100644
+--- a/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLibInternal.h
++++ b/MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLibInternal.h
+@@ -39,6 +39,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include <Library/BaseLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/HiiLib.h>
++#include <Library/UefiLib.h>
+ #include <Library/PcdLib.h>
+ #include <Library/DevicePathLib.h>
+ #include <Library/CustomizedDisplayLib.h>
+@@ -213,6 +214,15 @@ InitializeLibStrings (
+   VOID
+   );
+ 
++/**
++  Read the HII strings again if the language was changed.
++
++**/
++VOID
++RefreshLibStrings (
++  VOID
++  );
++
+ /**
+   Free the HII String.
+ 
+diff --git a/MdeModulePkg/Library/DeviceManagerUiLib/DeviceManager.c b/MdeModulePkg/Library/DeviceManagerUiLib/DeviceManager.c
+index c8ca25e..3f9ff5b 100644
+--- a/MdeModulePkg/Library/DeviceManagerUiLib/DeviceManager.c
++++ b/MdeModulePkg/Library/DeviceManagerUiLib/DeviceManager.c
+@@ -495,6 +495,66 @@ Done:
+   return IsNeedAdd;
+ }
+ 
++/**
++  Copy a string from another package list to a new token. All the languages are
++  copied, so that the copy follows changes of the current language.
++
++  @param  SourceHandle       The package list to copy the string from.
++  @param  SourceToken        The token of the string to copy.
++  @param  HiiHandle          The package list to copy the string to.
++
++  @return The new token.
++
++**/
++EFI_STRING_ID
++CopyHiiString (
++  IN EFI_HII_HANDLE  SourceHandle,
++  IN EFI_STRING_ID   SourceToken,
++  IN EFI_HII_HANDLE  HiiHandle
++  )
++{
++  EFI_STRING     String;
++  EFI_STRING_ID  Token;
++  CHAR8          *Languages;
++  CHAR8          *Language;
++  CHAR8          *End;
++  BOOLEAN        Last;
++
++  String = HiiGetString (SourceHandle, SourceToken, NULL);
++  if (String == NULL) {
++    String = HiiGetString (HiiHandle, STRING_TOKEN (STR_MISSING_STRING), NULL);
++    ASSERT (String != NULL);
++  }
++
++  Token = HiiSetString (HiiHandle, 0, String, NULL);
++  FreePool (String);
++
++  Languages = HiiGetSupportedLanguages (HiiHandle);
++  if ((Token == 0) || (Languages == NULL)) {
++    return Token;
++  }
++
++  Language = Languages;
++  do {
++    for (End = Language; (*End != ';') && (*End != 0); End++) {
++    }
++
++    Last = (BOOLEAN)(*End == 0);
++    *End = 0;
++
++    String = HiiGetString (SourceHandle, SourceToken, Language);
++    if (String != NULL) {
++      HiiSetString (HiiHandle, Token, String, Language);
++      FreePool (String);
++    }
++
++    Language = End + 1;
++  } while (!Last);
++
++  FreePool (Languages);
++  return Token;
++}
++
+ /**
+   Dynamic create Hii information for Device Manager.
+ 
+@@ -620,23 +680,8 @@ CreateDeviceManagerForm (
+           continue;
+         }
+ 
+-        String = HiiGetString (HiiHandles[Index], ((EFI_IFR_FORM_SET *)Ptr)->FormSetTitle, NULL);
+-        if (String == NULL) {
+-          String = HiiGetString (HiiHandle, STRING_TOKEN (STR_MISSING_STRING), NULL);
+-          ASSERT (String != NULL);
+-        }
+-
+-        Token = HiiSetString (HiiHandle, 0, String, NULL);
+-        FreePool (String);
+-
+-        String = HiiGetString (HiiHandles[Index], ((EFI_IFR_FORM_SET *)Ptr)->Help, NULL);
+-        if (String == NULL) {
+-          String = HiiGetString (HiiHandle, STRING_TOKEN (STR_MISSING_STRING), NULL);
+-          ASSERT (String != NULL);
+-        }
+-
+-        TokenHelp = HiiSetString (HiiHandle, 0, String, NULL);
+-        FreePool (String);
++        Token     = CopyHiiString (HiiHandles[Index], ((EFI_IFR_FORM_SET *)Ptr)->FormSetTitle, HiiHandle);
++        TokenHelp = CopyHiiString (HiiHandles[Index], ((EFI_IFR_FORM_SET *)Ptr)->Help, HiiHandle);
+ 
+         CopyMem (&FormSetGuid, &((EFI_IFR_FORM_SET *)Ptr)->Guid, sizeof (EFI_GUID));
+ 
+diff --git a/MdeModulePkg/Universal/Console/TerminalDxe/Terminal.h b/MdeModulePkg/Universal/Console/TerminalDxe/Terminal.h
+index 4238f84..416262e 100644
+--- a/MdeModulePkg/Universal/Console/TerminalDxe/Terminal.h
++++ b/MdeModulePkg/Universal/Console/TerminalDxe/Terminal.h
+@@ -13,6 +13,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include <Uefi.h>
+ 
+ #include <Guid/GlobalVariable.h>
++#include <Guid/MdeModuleHii.h>
+ #include <Guid/PcAnsi.h>
+ #include <Guid/TtyTerm.h>
+ #include <Guid/StatusCodeDataTypeVariable.h>
+diff --git a/MdeModulePkg/Universal/Console/TerminalDxe/TerminalConOut.c b/MdeModulePkg/Universal/Console/TerminalDxe/TerminalConOut.c
+index 7809869..7cb2c79 100644
+--- a/MdeModulePkg/Universal/Console/TerminalDxe/TerminalConOut.c
++++ b/MdeModulePkg/Universal/Console/TerminalDxe/TerminalConOut.c
+@@ -214,6 +214,13 @@ TerminalConOutOutputString (
+           );
+ 
+   for ( ; *WString != CHAR_NULL; WString++) {
++    //
++    // These set the width of the next characters and are not printed.
++    //
++    if ((*WString == NARROW_CHAR) || (*WString == WIDE_CHAR)) {
++      continue;
++    }
++
+     switch (TerminalDevice->TerminalType) {
+       case TerminalTypePcAnsi:
+       case TerminalTypeVt100:
+diff --git a/MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf b/MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+index 07e1914..98ecb0b 100644
+--- a/MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
++++ b/MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+@@ -43,6 +43,7 @@
+   BaseLib
+   PrintLib
+   HiiLib
++  UefiLib
+   MemoryAllocationLib
+   CustomizedDisplayLib
+ 
+diff --git a/MdeModulePkg/Universal/DisplayEngineDxe/FormDisplay.c b/MdeModulePkg/Universal/DisplayEngineDxe/FormDisplay.c
+index a7b7dc7..f68bc23 100644
+--- a/MdeModulePkg/Universal/DisplayEngineDxe/FormDisplay.c
++++ b/MdeModulePkg/Universal/DisplayEngineDxe/FormDisplay.c
+@@ -151,6 +151,8 @@ CHAR16  *gYesOption;
+ CHAR16  *gNoOption;
+ CHAR16  *gOkOption;
+ CHAR16  *gCancelOption;
++
++CHAR8  *mDisplayLanguage;  ///< The PlatformLang that the strings above were read with.
+ CHAR16  *gErrorPopup;
+ CHAR16  *gWarningPopup;
+ CHAR16  *gInfoPopup;
+@@ -441,6 +443,215 @@ GetWidth (
+   return ReturnWidth;
+ }
+ 
++/**
++  Register the F9 or F10 hot key, with the help string in the current language.
++
++  @param  FormBrowserEx2         The protocol to register the hot key with.
++  @param  ScanCode               SCAN_F9 or SCAN_F10.
++
++**/
++VOID
++RegisterDefaultHotKey (
++  IN EDKII_FORM_BROWSER_EXTENSION2_PROTOCOL  *FormBrowserEx2,
++  IN UINT16                                  ScanCode
++  )
++{
++  EFI_INPUT_KEY  HotKey;
++  EFI_STRING     NewString;
++
++  HotKey.UnicodeChar = CHAR_NULL;
++  HotKey.ScanCode    = ScanCode;
++  if (ScanCode == SCAN_F10) {
++    NewString = HiiGetString (gHiiHandle, STRING_TOKEN (FUNCTION_TEN_STRING), NULL);
++    ASSERT (NewString != NULL);
++    FormBrowserEx2->RegisterHotKey (&HotKey, BROWSER_ACTION_SUBMIT, 0, NewString);
++  } else {
++    NewString = HiiGetString (gHiiHandle, STRING_TOKEN (FUNCTION_NINE_STRING), NULL);
++    ASSERT (NewString != NULL);
++    FormBrowserEx2->RegisterHotKey (&HotKey, BROWSER_ACTION_DEFAULT, EFI_HII_DEFAULT_CLASS_STANDARD, NewString);
++  }
++
++  FreePool (NewString);
++}
++
++/**
++  Check whether a string is the text of a token of the display engine, in any of
++  the languages.
++
++  @param  String                 The string to check.
++  @param  Token                  The token to compare it with.
++
++  @retval TRUE                   It is the text of the token.
++  @retval FALSE                  It is some other text.
++
++**/
++BOOLEAN
++IsStringOfToken (
++  IN EFI_STRING     String,
++  IN EFI_STRING_ID  Token
++  )
++{
++  CHAR8       *Languages;
++  CHAR8       *Language;
++  CHAR8       *End;
++  EFI_STRING  TokenString;
++  BOOLEAN     Last;
++  BOOLEAN     Found;
++
++  Languages = HiiGetSupportedLanguages (gHiiHandle);
++  if (Languages == NULL) {
++    return FALSE;
++  }
++
++  Found    = FALSE;
++  Language = Languages;
++  do {
++    for (End = Language; (*End != ';') && (*End != 0); End++) {
++    }
++
++    Last = (BOOLEAN)(*End == 0);
++    *End = 0;
++
++    TokenString = HiiGetString (gHiiHandle, Token, Language);
++    if (TokenString != NULL) {
++      Found = (BOOLEAN)(StrCmp (String, TokenString) == 0);
++      FreePool (TokenString);
++    }
++
++    Language = End + 1;
++  } while (!Found && !Last);
++
++  FreePool (Languages);
++  return Found;
++}
++
++/**
++  Change the help strings of the F9 and F10 hot keys to the current language, in the
++  current form and in the browser, unless someone else registered these keys.
++
++**/
++VOID
++RefreshHotKeys (
++  VOID
++  )
++{
++  EFI_STATUS                              Status;
++  EDKII_FORM_BROWSER_EXTENSION2_PROTOCOL  *FormBrowserEx2;
++  LIST_ENTRY                              *Link;
++  BROWSER_HOT_KEY                         *HotKey;
++  EFI_STRING_ID                           Token;
++  EFI_STRING                              NewString;
++
++  for (Link = GetFirstNode (&gFormData->HotKeyListHead);
++       !IsNull (&gFormData->HotKeyListHead, Link);
++       Link = GetNextNode (&gFormData->HotKeyListHead, Link))
++  {
++    HotKey = BROWSER_HOT_KEY_FROM_LINK (Link);
++    if (HotKey->KeyData->ScanCode == SCAN_F10) {
++      Token = STRING_TOKEN (FUNCTION_TEN_STRING);
++    } else if (HotKey->KeyData->ScanCode == SCAN_F9) {
++      Token = STRING_TOKEN (FUNCTION_NINE_STRING);
++    } else {
++      continue;
++    }
++
++    NewString = HiiGetString (gHiiHandle, Token, NULL);
++    if (NewString == NULL) {
++      continue;
++    }
++
++    if ((StrCmp (HotKey->HelpString, NewString) == 0) || !IsStringOfToken (HotKey->HelpString, Token)) {
++      FreePool (NewString);
++      continue;
++    }
++
++    //
++    // The hot keys in the form data are copies of those in the browser.
++    //
++    FreePool (HotKey->HelpString);
++    HotKey->HelpString = NewString;
++
++    Status = gBS->LocateProtocol (&gEdkiiFormBrowserEx2ProtocolGuid, NULL, (VOID **)&FormBrowserEx2);
++    if (!EFI_ERROR (Status)) {
++      FormBrowserEx2->RegisterHotKey (HotKey->KeyData, BROWSER_ACTION_UNREGISTER, 0, NULL);
++      RegisterDefaultHotKey (FormBrowserEx2, HotKey->KeyData->ScanCode);
++    }
++  }
++}
++
++/**
++  Read the strings of the display engine again if the language was changed.
++
++**/
++VOID
++RefreshDisplayLanguage (
++  VOID
++  )
++{
++  CHAR8  *Language;
++
++  GetEfiGlobalVariable2 (L"PlatformLang", (VOID **)&Language, NULL);
++  if (Language == NULL) {
++    return;
++  }
++
++  if ((mDisplayLanguage != NULL) && (AsciiStrCmp (Language, mDisplayLanguage) == 0)) {
++    FreePool (Language);
++    return;
++  }
++
++  FreeDisplayStrings ();
++  InitializeDisplayStrings ();
++
++  if (mDisplayLanguage != NULL) {
++    FreePool (mDisplayLanguage);
++  }
++
++  mDisplayLanguage = Language;
++}
++
++/**
++  Check whether a line can be broken between two characters, at least one of which
++  is wide. Chinese and Japanese don't have spaces between words, so a line can be
++  broken anywhere, except before closing punctuation or after an opening bracket.
++
++  @param  Previous               The character before the line break.
++  @param  Next                   The character after the line break.
++
++  @retval TRUE                   The line can be broken.
++  @retval FALSE                  The line can't be broken.
++
++**/
++BOOLEAN
++IsLineBreakAllowed (
++  IN CHAR16  Previous,
++  IN CHAR16  Next
++  )
++{
++  STATIC CONST CHAR16  NotAtStart[] = {
++    L')',   L',',   L'.',   L':',   L';',   L'?',   L'!',
++    0x3001, 0x3002, 0x300D, 0x300F,                 // Comma, full stop, closing brackets
++    0xFF01, 0xFF09, 0xFF0C, 0xFF1A, 0xFF1B, 0xFF1F, // Full width ! ) , : ; ?
++    0x3063, 0x3083, 0x3085, 0x3087,                 // Small hiragana
++    0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9,         // Small katakana
++    0x30C3, 0x30E3, 0x30E5, 0x30E7, 0x30FC,         // Small katakana, long vowel mark
++    0
++  };
++  UINTN                Index;
++
++  if ((Previous == L'(') || (Previous == 0x300C) || (Previous == 0x300E) || (Previous == 0xFF08)) {
++    return FALSE;
++  }
++
++  for (Index = 0; NotAtStart[Index] != 0; Index++) {
++    if (Next == NotAtStart[Index]) {
++      return FALSE;
++    }
++  }
++
++  return TRUE;
++}
++
+ /**
+   Will copy LineWidth amount of a string in the OutputString buffer and return the
+   number of CHAR16 characters that were copied into the OutputString buffer.
+@@ -475,6 +686,9 @@ GetLineByWidth (
+   BOOLEAN  ReturnFlag;
+   UINT16   LastSpaceOffset;
+   UINT16   LastGlyphWidth;
++  CHAR16   Character;
++  CHAR16   PreviousCharacter;
++  UINT16   PreviousGlyphWidth;
+ 
+   if ((InputString == NULL) || (Index == NULL) || (OutputString == NULL)) {
+     return 0;
+@@ -491,6 +705,8 @@ GetLineByWidth (
+   LastGlyphWidth     = OriginalGlyphWidth;
+   ReturnFlag         = FALSE;
+   LastSpaceOffset    = 0;
++  PreviousCharacter  = CHAR_NULL;
++  PreviousGlyphWidth = 1;
+ 
+   //
+   // NARROW_CHAR can not be printed in screen, so if a line only contain  the two CHARs: 'NARROW_CHAR + CHAR_CARRIAGE_RETURN' , it is a empty line  in Screen.
+@@ -520,8 +736,24 @@ GetLineByWidth (
+         break;
+ 
+       default:
++        Character   = InputString[*Index + StrOffset];
+         GlyphOffset = GlyphOffset + *GlyphWidth;
+ 
++        //
++        // Lines can also be broken before or after a wide character. This includes
++        // the character that does not fit in the line.
++        //
++        if ((PreviousCharacter != CHAR_NULL) &&
++            ((PreviousGlyphWidth == 2) || (*GlyphWidth == 2)) &&
++            IsLineBreakAllowed (PreviousCharacter, Character))
++        {
++          LastSpaceOffset = StrOffset;
++          LastGlyphWidth  = *GlyphWidth;
++        }
++
++        PreviousCharacter  = Character;
++        PreviousGlyphWidth = *GlyphWidth;
++
+         //
+         // Record the last space info in this line. Will be used in rewind.
+         //
+@@ -539,11 +771,12 @@ GetLineByWidth (
+   }
+ 
+   //
+-  // Rewind the string from the maximum size until we see a space to break the line
++  // Rewind the string from the maximum size until we see a place to break the line
+   //
+   if (GlyphOffset > LineWidth) {
+     //
+-    // Rewind the string to last space char in this line.
++    // Rewind the string to last space char in this line, or the last place where
++    // it can be broken next to a wide char.
+     //
+     if (LastSpaceOffset != 0) {
+       StrOffset   = LastSpaceOffset;
+@@ -4123,6 +4356,9 @@ FormDisplay (
+   gUserInput = UserInputData;
+   gFormData  = FormData;
+ 
++  RefreshDisplayLanguage ();
++  RefreshHotKeys ();
++
+   //
+   // Process the status info first.
+   //
+@@ -4239,8 +4475,6 @@ InitializeDisplayEngine (
+   )
+ {
+   EFI_STATUS                              Status;
+-  EFI_INPUT_KEY                           HotKey;
+-  EFI_STRING                              NewString;
+   EDKII_FORM_BROWSER_EXTENSION2_PROTOCOL  *FormBrowserEx2;
+ 
+   //
+@@ -4277,6 +4511,7 @@ InitializeDisplayEngine (
+   ASSERT_EFI_ERROR (Status);
+ 
+   InitializeDisplayStrings ();
++  GetEfiGlobalVariable2 (L"PlatformLang", (VOID **)&mDisplayLanguage, NULL);
+ 
+   ZeroMem (&gHighligthMenuInfo, sizeof (gHighligthMenuInfo));
+   ZeroMem (&gOldFormEntry, sizeof (gOldFormEntry));
+@@ -4289,18 +4524,8 @@ InitializeDisplayEngine (
+     //
+     // Register the default HotKey F9 and F10 again.
+     //
+-    HotKey.UnicodeChar = CHAR_NULL;
+-    HotKey.ScanCode    = SCAN_F10;
+-    NewString          = HiiGetString (gHiiHandle, STRING_TOKEN (FUNCTION_TEN_STRING), NULL);
+-    ASSERT (NewString != NULL);
+-    FormBrowserEx2->RegisterHotKey (&HotKey, BROWSER_ACTION_SUBMIT, 0, NewString);
+-    FreePool (NewString);
+-
+-    HotKey.ScanCode = SCAN_F9;
+-    NewString       = HiiGetString (gHiiHandle, STRING_TOKEN (FUNCTION_NINE_STRING), NULL);
+-    ASSERT (NewString != NULL);
+-    FormBrowserEx2->RegisterHotKey (&HotKey, BROWSER_ACTION_DEFAULT, EFI_HII_DEFAULT_CLASS_STANDARD, NewString);
+-    FreePool (NewString);
++    RegisterDefaultHotKey (FormBrowserEx2, SCAN_F10);
++    RegisterDefaultHotKey (FormBrowserEx2, SCAN_F9);
+   }
+ 
+   return EFI_SUCCESS;
+@@ -4325,6 +4550,10 @@ UnloadDisplayEngine (
+ 
+   FreeDisplayStrings ();
+ 
++  if (mDisplayLanguage != NULL) {
++    FreePool (mDisplayLanguage);
++  }
++
+   if (gHighligthMenuInfo.HLTOpCode != NULL) {
+     FreePool (gHighligthMenuInfo.HLTOpCode);
+   }
+diff --git a/MdeModulePkg/Universal/DisplayEngineDxe/FormDisplay.h b/MdeModulePkg/Universal/DisplayEngineDxe/FormDisplay.h
+index 6e26704..377af6d 100644
+--- a/MdeModulePkg/Universal/DisplayEngineDxe/FormDisplay.h
++++ b/MdeModulePkg/Universal/DisplayEngineDxe/FormDisplay.h
+@@ -14,6 +14,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/BaseLib.h>
+ #include <Library/HiiLib.h>
++#include <Library/UefiLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/PrintLib.h>
+ #include <Library/CustomizedDisplayLib.h>
+diff --git a/MdeModulePkg/Universal/DisplayEngineDxe/InputHandler.c b/MdeModulePkg/Universal/DisplayEngineDxe/InputHandler.c
+index f70feeb..8842934 100644
+--- a/MdeModulePkg/Universal/DisplayEngineDxe/InputHandler.c
++++ b/MdeModulePkg/Universal/DisplayEngineDxe/InputHandler.c
+@@ -1359,8 +1359,8 @@ GetSelectionInputPopUp (
+     OneOfOption = DISPLAY_QUESTION_OPTION_FROM_LINK (Link);
+ 
+     StringPtr = GetToken (OneOfOption->OptionOpCode->Option, gFormData->HiiHandle);
+-    if (StrLen (StringPtr) > PopUpWidth) {
+-      PopUpWidth = StrLen (StringPtr);
++    if ((GetStringWidth (StringPtr) - 2) / 2 > PopUpWidth) {
++      PopUpWidth = (GetStringWidth (StringPtr) - 2) / 2;
+     }
+ 
+     FreePool (StringPtr);
+-- 
+2.43.0
+

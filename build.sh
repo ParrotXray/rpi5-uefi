@@ -62,24 +62,28 @@ if [ ${MACHINE_TYPE} != 'aarch64' ]; then
 fi
 
 #
-# Apply the local patches to the edk2-platforms submodule (its upstream is
-# archived). They are a series, so look for the last one that is already
-# applied, and continue from there. The ones before it can't be checked by
-# themselves, as later ones may change the same lines.
+# Apply the local patches to a submodule. They are a series, so look for the last
+# one that is already applied, and continue from there. The ones before it can't be
+# checked by themselves, as later ones may change the same lines.
 #
-PATCHES=(patches/edk2-platforms/*.patch)
-APPLIED=${#PATCHES[@]}
-while [ ${APPLIED} -gt 0 ]; do
-    if git -C edk2-platforms apply --reverse --check "../${PATCHES[APPLIED - 1]}" 2>/dev/null; then
-        break
-    fi
-    APPLIED=$((APPLIED - 1))
-done
-for patch in "${PATCHES[@]:APPLIED}"; do
-    [ -e "${patch}" ] || continue
-    echo "Applying ${patch}"
-    git -C edk2-platforms apply "../${patch}" || exit
-done
+apply_patches() {
+    local patches=(patches/${1}/*.patch)
+    local applied=${#patches[@]}
+    while [ ${applied} -gt 0 ]; do
+        if git -C "${1}" apply --reverse --check "../${patches[applied - 1]}" 2>/dev/null; then
+            break
+        fi
+        applied=$((applied - 1))
+    done
+    for patch in "${patches[@]:applied}"; do
+        [ -e "${patch}" ] || continue
+        echo "Applying ${patch}"
+        git -C "${1}" apply "../${patch}" || exit
+    done
+}
+
+apply_patches edk2
+apply_patches edk2-platforms
 
 #
 # Build TF-A

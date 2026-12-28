@@ -56,6 +56,13 @@ The UEFI provides options that can be viewed and changed using the UI configurat
 
 Configuration through the user interface is fairly straightforward and help/navigation information is provided around the menus.
 
+## Language
+The menus are available in English (default), Traditional Chinese (繁體中文), Simplified Chinese (简体中文) and Japanese (日本語). To change the language, use the first option of the setup menu, `Select Language`. The change is immediate, and it's kept after a reset.
+
+The main menus, the boot menus and the Raspberry Pi settings are translated. Less common pages (network, Secure Boot, RAM disk), some messages and the UEFI Shell are only in English. The Chinese and Japanese menus need a display: on the serial console, their characters are shown as `?`.
+
+The translations have not been reviewed by native speakers yet, corrections are welcome. They are in the `.uni` files, which are changed by the patches in `patches/edk2` and `patches/edk2-platforms`. If you use new characters, run `edk2-platforms/Platform/RaspberryPi/Drivers/CjkFontDxe/MakeGlyphs.py edk2/MdeModulePkg edk2-platforms/Platform/RaspberryPi` to add them to the font.
+
 ## PCI Express
 The PCIe connector is limited to Gen 2 speed by default. For other modes, go to `Device Manager`->`Raspberry Pi Configuration`->`PCI Express` and change `Link Speed`.
 
@@ -160,5 +167,7 @@ It needs the `dosfstools`, `fdisk` and `mtools` packages. The `Test image` workf
 
 ## Licenses
 Most files are licensed under the default EDK2 license, [BSD-2-Clause-Patent](https://github.com/tianocore/edk2/blob/master/License.txt).
+
+The Chinese and Japanese characters are from [GNU Unifont](https://unifoundry.com/unifont/), which is licensed under the [SIL Open Font License 1.1](https://openfontlicense.org).
 
 For TF-A, see: <https://github.com/ARM-software/arm-trusted-firmware/blob/master/docs/license.rst>
