@@ -95,6 +95,8 @@ The Ethernet port can be used within UEFI, for example to boot from the network.
 
 * If you're running the RPi downstream kernel, enabling Device Tree instead of ACPI will provide better hardware support. To do so, go to `Device Manager`->`Raspberry Pi Configuration`->`ACPI / Device Tree` and change `System Table Mode`.
 
+  Don't do this with the generic kernels of most distros. They may not support the included Device Tree, so they don't find USB drives and SD cards, and stop at `Mounting root file system`. To go back, change `System Table Mode` to `ACPI`.
+
 # Status
 
 ## Supported OSes

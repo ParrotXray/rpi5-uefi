@@ -1,0 +1,118 @@
+From 0b5537b7670ca16c766a7c11dae002a2435449f1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 03:48:27 +0000
+Subject: [PATCH] Silicon/RaspberryPi/RpiSiliconPkg: Rp1EthDxe: make the start
+ more reliable
+
+- Wait for the PHY after its reset. It may respond before it's ready.
+- Set the AXI pipeline of the MAC up, like the device tree of the board does.
+- Go on if the clocks can't be set up, as the boot loader starts them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01637Dg6UwDvVRehiofm12hX
+---
+ .../Drivers/Rp1EthDxe/DriverBinding.c           |  8 ++++++--
+ .../RpiSiliconPkg/Drivers/Rp1EthDxe/Gem.c       | 17 +++++++++++++++++
+ .../RpiSiliconPkg/Drivers/Rp1EthDxe/GemRegs.h   |  5 +++++
+ .../RpiSiliconPkg/Drivers/Rp1EthDxe/Phy.c       |  6 ++++++
+ 4 files changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/DriverBinding.c b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/DriverBinding.c
+index ca0ae37..9fbe549 100644
+--- a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/DriverBinding.c
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/DriverBinding.c
+@@ -344,10 +344,14 @@ Rp1EthDriverBindingStart (
+   }
+ 
+   Status = Rp1ClockEnableEthernet (Eth->Rp1Base);
+-  if (!EFI_ERROR (Status)) {
+-    Status = GemProbe (Eth);
++  if (EFI_ERROR (Status)) {
++    //
++    // The boot loader normally leaves the transmit clock running.
++    //
++    DEBUG ((DEBUG_WARN, "RP1 Ethernet: Failed to set the clocks up. Status=%r\n", Status));
+   }
+ 
++  Status = GemProbe (Eth);
+   if (!EFI_ERROR (Status)) {
+     Status = PhyInitialize (Eth);
+   }
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Gem.c b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Gem.c
+index f3fb1bd..5c29d04 100644
+--- a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Gem.c
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Gem.c
+@@ -22,6 +22,11 @@
+ #define GEM_DRAIN_TIMEOUT_US  10000
+ #define GEM_POLL_INTERVAL_US  10
+ 
++//
++// Outstanding bus requests, the same as in the device tree of the board
++//
++#define GEM_AXI_MAX_PIPE      8
++
+ STATIC
+ UINT32
+ GemRead (
+@@ -467,6 +472,18 @@ GemStart (
+     );
+   GemWrite (Eth, GEM_PBUFRXCUT, 0);
+ 
++  //
++  // With the reset values, the MAC in RP1 has been reported not to transmit.
++  //
++  GemWrite (
++    Eth,
++    GEM_AMP,
++    (GemRead (Eth, GEM_AMP) & ~(UINT32)GEM_AMP_MASK) |
++    (GEM_AXI_MAX_PIPE << GEM_AMP_AR2R_SHIFT) |
++    (GEM_AXI_MAX_PIPE << GEM_AMP_AW2W_SHIFT) |
++    GEM_AMP_AW2B_FILL
++    );
++
+   //
+   // The upper halves are shared by all queues. All rings are in the same
+   // allocation, which is below 4 GB.
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/GemRegs.h b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/GemRegs.h
+index d70bf48..d8035fc 100644
+--- a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/GemRegs.h
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/GemRegs.h
+@@ -71,6 +71,11 @@
+ #define GEM_MAN_CODE                  BIT17
+ 
+ #define GEM_PBUFRXCUT                 0x044   // Receive partial store and forward
++#define GEM_AMP                       0x054   // AXI maximum pipeline
++#define GEM_AMP_AR2R_SHIFT            0       // Outstanding read requests
++#define GEM_AMP_AW2W_SHIFT            8       // Outstanding write requests
++#define GEM_AMP_AW2B_FILL             BIT16   // Count writes until their response
++#define GEM_AMP_MASK                  0x1ffff
+ #define GEM_HRB                       0x080   // Hash register, bottom
+ #define GEM_HRT                       0x084   // Hash register, top
+ #define GEM_SA1B                      0x088   // Specific address 1, bottom
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Phy.c b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Phy.c
+index a36376b..b902f7d 100644
+--- a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Phy.c
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Phy.c
+@@ -18,6 +18,7 @@
+ 
+ #define PHY_COUNT                     32
+ #define PHY_RESET_ASSERT_US           5000
++#define PHY_RESET_RECOVERY_US         150000
+ #define PHY_RESET_TIMEOUT_US          100000
+ #define PHY_RESET_POLL_US             5000
+ 
+@@ -158,6 +159,11 @@ PhyInitialize (
+   MicroSecondDelay (PHY_RESET_ASSERT_US);
+   Rp1GpioSetOutput (Eth->Rp1Base, Eth->Platform->PhyResetGpio, TRUE);
+ 
++  //
++  // The PHY may respond before it's ready, and then lose what is written to it.
++  //
++  MicroSecondDelay (PHY_RESET_RECOVERY_US);
++
+   Eth->PhyAddress = Eth->Platform->PhyAddress;
+ 
+   for (Elapsed = 0; Elapsed < PHY_RESET_TIMEOUT_US; Elapsed += PHY_RESET_POLL_US) {
+-- 
+2.43.0
+
