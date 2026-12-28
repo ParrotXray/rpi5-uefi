@@ -1,0 +1,3202 @@
+From b1ce15b575618faf263237b656cc6acc5f6aa8d1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 01:08:35 +0000
+Subject: [PATCH 07/10] Silicon/RaspberryPi/RpiSiliconPkg: add RP1 Ethernet
+ driver
+
+RP1 has a Cadence GEM_GXL gigabit MAC. The driver binds to the RP1 bus
+protocol and creates a child with the Simple Network and Adapter
+Information protocols, so the network stack can run on top of it. The
+platform tells it the MAC address and how the PHY is wired.
+
+The MAC is polled. Descriptors and packet buffers are in one uncached
+allocation, and frames are copied to and from it. DMA is stopped at
+ExitBootServices, as the OS then reuses that memory.
+
+The RGMII clock delays and the actual speed of the link are specific to
+Broadcom PHYs, like the BCM54213PE of all the current boards. Everything
+else uses the standard PHY registers.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01637Dg6UwDvVRehiofm12hX
+---
+ .../Drivers/Rp1EthDxe/AdapterInfo.c           | 137 ++++
+ .../Drivers/Rp1EthDxe/ComponentName.c         | 136 ++++
+ .../Drivers/Rp1EthDxe/DriverBinding.c         | 589 ++++++++++++++
+ .../RpiSiliconPkg/Drivers/Rp1EthDxe/Gem.c     | 715 ++++++++++++++++
+ .../RpiSiliconPkg/Drivers/Rp1EthDxe/GemRegs.h | 120 +++
+ .../RpiSiliconPkg/Drivers/Rp1EthDxe/Phy.c     | 328 ++++++++
+ .../Drivers/Rp1EthDxe/Rp1EthDxe.h             | 210 +++++
+ .../Drivers/Rp1EthDxe/Rp1EthDxe.inf           |  58 ++
+ .../Drivers/Rp1EthDxe/SimpleNetwork.c         | 769 ++++++++++++++++++
+ .../Include/Protocol/Rp1EthernetPlatform.h    |  23 +
+ .../RpiSiliconPkg/RpiSiliconPkg.dec           |   1 +
+ 11 files changed, 3086 insertions(+)
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/AdapterInfo.c
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/ComponentName.c
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/DriverBinding.c
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Gem.c
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/GemRegs.h
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Phy.c
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Rp1EthDxe.h
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Rp1EthDxe.inf
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/SimpleNetwork.c
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Include/Protocol/Rp1EthernetPlatform.h
+
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/AdapterInfo.c b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/AdapterInfo.c
+new file mode 100644
+index 0000000..1b85b17
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/AdapterInfo.c
+@@ -0,0 +1,137 @@
++/** @file
++ *
++ *  Adapter Information Protocol: reports the media state.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#include <Uefi.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++
++#include "Rp1EthDxe.h"
++
++/**
++  Returns the current state information for the adapter.
++
++  @param[in]  This                  Protocol instance.
++  @param[in]  InformationType       Type of information.
++  @param[out] InformationBlock      The information, to be freed by the caller.
++  @param[out] InformationBlockSize  Size of the information.
++
++  @retval EFI_SUCCESS            The information was returned.
++  @retval EFI_UNSUPPORTED        The type is not known.
++  @retval EFI_OUT_OF_RESOURCES   Out of memory.
++  @retval EFI_INVALID_PARAMETER  A parameter is NULL.
++
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthAipGetInformation (
++  IN  EFI_ADAPTER_INFORMATION_PROTOCOL  *This,
++  IN  EFI_GUID                          *InformationType,
++  OUT VOID                              **InformationBlock,
++  OUT UINTN                             *InformationBlockSize
++  )
++{
++  EFI_ADAPTER_INFO_MEDIA_STATE  *MediaState;
++  RP1_ETH_DATA                  *Eth;
++  EFI_TPL                       OldTpl;
++
++  if ((This == NULL) || (InformationType == NULL) ||
++      (InformationBlock == NULL) || (InformationBlockSize == NULL))
++  {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  if (!CompareGuid (InformationType, &gEfiAdapterInfoMediaStateGuid)) {
++    return EFI_UNSUPPORTED;
++  }
++
++  MediaState = AllocateZeroPool (sizeof (*MediaState));
++  if (MediaState == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  Eth    = RP1_ETH_FROM_AIP (This);
++  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
++
++  Rp1EthUpdateLink (Eth, FALSE);
++
++  if (Eth->Link.Up) {
++    MediaState->MediaState = EFI_SUCCESS;
++  } else if (Rp1EthGetTimeNs () - Eth->LinkDownTime < RP1_ETH_LINK_TIMEOUT_NS) {
++    //
++    // Negotiation takes a few seconds, so the caller should wait.
++    //
++    MediaState->MediaState = EFI_NOT_READY;
++  } else {
++    MediaState->MediaState = EFI_NO_MEDIA;
++  }
++
++  gBS->RestoreTPL (OldTpl);
++
++  *InformationBlock     = MediaState;
++  *InformationBlockSize = sizeof (*MediaState);
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Sets state information for the adapter. Nothing can be set.
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthAipSetInformation (
++  IN EFI_ADAPTER_INFORMATION_PROTOCOL  *This,
++  IN EFI_GUID                          *InformationType,
++  IN VOID                              *InformationBlock,
++  IN UINTN                             InformationBlockSize
++  )
++{
++  if ((This == NULL) || (InformationType == NULL) || (InformationBlock == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  if (CompareGuid (InformationType, &gEfiAdapterInfoMediaStateGuid)) {
++    return EFI_WRITE_PROTECTED;
++  }
++
++  return EFI_UNSUPPORTED;
++}
++
++/**
++  Gets the supported information types, to be freed by the caller.
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthAipGetSupportedTypes (
++  IN  EFI_ADAPTER_INFORMATION_PROTOCOL  *This,
++  OUT EFI_GUID                          **InfoTypesBuffer,
++  OUT UINTN                             *InfoTypesBufferCount
++  )
++{
++  if ((This == NULL) || (InfoTypesBuffer == NULL) || (InfoTypesBufferCount == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  *InfoTypesBuffer = AllocateCopyPool (sizeof (EFI_GUID), &gEfiAdapterInfoMediaStateGuid);
++  if (*InfoTypesBuffer == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  *InfoTypesBufferCount = 1;
++
++  return EFI_SUCCESS;
++}
++
++CONST EFI_ADAPTER_INFORMATION_PROTOCOL  mRp1EthAipTemplate = {
++  Rp1EthAipGetInformation,
++  Rp1EthAipSetInformation,
++  Rp1EthAipGetSupportedTypes
++};
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/ComponentName.c b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/ComponentName.c
+new file mode 100644
+index 0000000..a673f7e
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/ComponentName.c
+@@ -0,0 +1,136 @@
++/** @file
++ *
++ *  Component Name protocols.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#include <Uefi.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiLib.h>
++
++#include "Rp1EthDxe.h"
++
++STATIC EFI_UNICODE_STRING_TABLE  mRp1EthDriverNameTable[] = {
++  { "eng;en", L"Raspberry Pi RP1 Ethernet Driver" },
++  { NULL,     NULL                                }
++};
++
++STATIC EFI_UNICODE_STRING_TABLE  mRp1EthChildNameTable[] = {
++  { "eng;en", L"Raspberry Pi RP1 Ethernet" },
++  { NULL,     NULL                         }
++};
++
++/**
++  Retrieves the user readable name of the driver.
++
++  @param[in]  This        Protocol instance.
++  @param[in]  Language    Language of the name.
++  @param[out] DriverName  The name.
++
++  @retval EFI_SUCCESS            The name was returned.
++  @retval EFI_INVALID_PARAMETER  Language or DriverName is NULL.
++  @retval EFI_UNSUPPORTED        The language is not supported.
++
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthComponentNameGetDriverName (
++  IN  EFI_COMPONENT_NAME_PROTOCOL  *This,
++  IN  CHAR8                        *Language,
++  OUT CHAR16                       **DriverName
++  )
++{
++  return LookupUnicodeString2 (
++           Language,
++           This->SupportedLanguages,
++           mRp1EthDriverNameTable,
++           DriverName,
++           (BOOLEAN)(This == &mRp1EthComponentName)
++           );
++}
++
++/**
++  Retrieves the user readable name of the network interface.
++
++  @param[in]  This              Protocol instance.
++  @param[in]  ControllerHandle  Controller that this driver is managing.
++  @param[in]  ChildHandle       Child that this driver has created.
++  @param[in]  Language          Language of the name.
++  @param[out] ControllerName    The name.
++
++  @retval EFI_SUCCESS            The name was returned.
++  @retval EFI_INVALID_PARAMETER  A parameter is not valid.
++  @retval EFI_UNSUPPORTED        The handles are not managed by this driver, or
++                                 the language is not supported.
++
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthComponentNameGetControllerName (
++  IN  EFI_COMPONENT_NAME_PROTOCOL  *This,
++  IN  EFI_HANDLE                   ControllerHandle,
++  IN  EFI_HANDLE                   ChildHandle  OPTIONAL,
++  IN  CHAR8                        *Language,
++  OUT CHAR16                       **ControllerName
++  )
++{
++  EFI_STATUS  Status;
++
++  //
++  // The controller itself is named by Rp1BusDxe.
++  //
++  if (ChildHandle == NULL) {
++    return EFI_UNSUPPORTED;
++  }
++
++  Status = EfiTestManagedDevice (
++             ControllerHandle,
++             mRp1EthDriverBinding.DriverBindingHandle,
++             &gRp1BusProtocolGuid
++             );
++  if (!EFI_ERROR (Status)) {
++    Status = EfiTestChildHandle (ControllerHandle, ChildHandle, &gRp1BusProtocolGuid);
++  }
++
++  if (!EFI_ERROR (Status)) {
++    //
++    // Rp1BusDxe has children too.
++    //
++    Status = gBS->OpenProtocol (
++                    ChildHandle,
++                    &gEfiSimpleNetworkProtocolGuid,
++                    NULL,
++                    mRp1EthDriverBinding.DriverBindingHandle,
++                    ControllerHandle,
++                    EFI_OPEN_PROTOCOL_TEST_PROTOCOL
++                    );
++  }
++
++  if (EFI_ERROR (Status)) {
++    return EFI_UNSUPPORTED;
++  }
++
++  return LookupUnicodeString2 (
++           Language,
++           This->SupportedLanguages,
++           mRp1EthChildNameTable,
++           ControllerName,
++           (BOOLEAN)(This == &mRp1EthComponentName)
++           );
++}
++
++GLOBAL_REMOVE_IF_UNREFERENCED EFI_COMPONENT_NAME_PROTOCOL  mRp1EthComponentName = {
++  Rp1EthComponentNameGetDriverName,
++  Rp1EthComponentNameGetControllerName,
++  "eng"
++};
++
++GLOBAL_REMOVE_IF_UNREFERENCED EFI_COMPONENT_NAME2_PROTOCOL  mRp1EthComponentName2 = {
++  (EFI_COMPONENT_NAME2_GET_DRIVER_NAME)Rp1EthComponentNameGetDriverName,
++  (EFI_COMPONENT_NAME2_GET_CONTROLLER_NAME)Rp1EthComponentNameGetControllerName,
++  "en"
++};
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/DriverBinding.c b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/DriverBinding.c
+new file mode 100644
+index 0000000..ca0ae37
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/DriverBinding.c
+@@ -0,0 +1,589 @@
++/** @file
++ *
++ *  Driver Binding protocol, and the creation of the network interface.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#include <Uefi.h>
++#include <Guid/EventGroup.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/DevicePathLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/Rp1ClockLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiLib.h>
++#include <Rp1.h>
++
++#include "Rp1EthDxe.h"
++
++#define RP1_ETH_IF_TYPE_ETHERNET  1
++
++/**
++  Tests to see if this driver supports a given controller.
++
++  @param[in] This                 Protocol instance.
++  @param[in] ControllerHandle     Controller to test.
++  @param[in] RemainingDevicePath  Ignored.
++
++  @retval EFI_SUCCESS          The driver supports the controller.
++  @retval EFI_ALREADY_STARTED  The driver is managing the controller already.
++  @return                      The driver does not support the controller.
++
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthDriverBindingSupported (
++  IN EFI_DRIVER_BINDING_PROTOCOL  *This,
++  IN EFI_HANDLE                   ControllerHandle,
++  IN EFI_DEVICE_PATH_PROTOCOL     *RemainingDevicePath  OPTIONAL
++  )
++{
++  EFI_STATUS                      Status;
++  RP1_BUS_PROTOCOL                *Rp1Bus;
++  RP1_ETHERNET_PLATFORM_PROTOCOL  *Platform;
++
++  Status = gBS->OpenProtocol (
++                  ControllerHandle,
++                  &gRp1BusProtocolGuid,
++                  (VOID **)&Rp1Bus,
++                  This->DriverBindingHandle,
++                  ControllerHandle,
++                  EFI_OPEN_PROTOCOL_BY_DRIVER
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  gBS->CloseProtocol (
++         ControllerHandle,
++         &gRp1BusProtocolGuid,
++         This->DriverBindingHandle,
++         ControllerHandle
++         );
++
++  Status = gBS->LocateProtocol (&gRp1EthernetPlatformProtocolGuid, NULL, (VOID **)&Platform);
++
++  return EFI_ERROR (Status) ? EFI_UNSUPPORTED : EFI_SUCCESS;
++}
++
++/**
++  Stop the MAC before the OS takes over the memory that it writes to.
++**/
++STATIC
++VOID
++EFIAPI
++Rp1EthExitBootServices (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  RP1_ETH_DATA  *Eth;
++
++  Eth = Context;
++
++  if (Eth->SnpMode.State == EfiSimpleNetworkInitialized) {
++    GemStop (Eth);
++  }
++
++  Eth->SnpMode.State = EfiSimpleNetworkStopped;
++}
++
++/**
++  Signal the WaitForPacket event if there is a received frame.
++**/
++STATIC
++VOID
++EFIAPI
++Rp1EthWaitForPacket (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  RP1_ETH_DATA  *Eth;
++
++  Eth = Context;
++
++  if ((Eth->SnpMode.State == EfiSimpleNetworkInitialized) && GemReceivePending (Eth)) {
++    gBS->SignalEvent (Event);
++  }
++}
++
++/**
++  Allocate the memory shared with the MAC.
++**/
++STATIC
++EFI_STATUS
++Rp1EthAllocateDma (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  EFI_STATUS  Status;
++  VOID        *Buffer;
++  UINTN       Bytes;
++
++  Status = Eth->PciIo->AllocateBuffer (
++                         Eth->PciIo,
++                         AllocateAnyPages,
++                         EfiBootServicesData,
++                         EFI_SIZE_TO_PAGES (sizeof (RP1_ETH_DMA_AREA)),
++                         &Buffer,
++                         0
++                         );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Bytes  = sizeof (RP1_ETH_DMA_AREA);
++  Status = Eth->PciIo->Map (
++                         Eth->PciIo,
++                         EfiPciIoOperationBusMasterCommonBuffer,
++                         Buffer,
++                         &Bytes,
++                         &Eth->DmaDeviceAddress,
++                         &Eth->DmaMapping
++                         );
++  if (!EFI_ERROR (Status) && (Bytes != sizeof (RP1_ETH_DMA_AREA))) {
++    Eth->PciIo->Unmap (Eth->PciIo, Eth->DmaMapping);
++    Status = EFI_OUT_OF_RESOURCES;
++  }
++
++  if (EFI_ERROR (Status)) {
++    Eth->PciIo->FreeBuffer (
++                  Eth->PciIo,
++                  EFI_SIZE_TO_PAGES (sizeof (RP1_ETH_DMA_AREA)),
++                  Buffer
++                  );
++    return Status;
++  }
++
++  Eth->Dma = Buffer;
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Free everything that is owned by the driver context, including itself.
++**/
++STATIC
++VOID
++Rp1EthFree (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  if (Eth->Dma != NULL) {
++    Eth->PciIo->Unmap (Eth->PciIo, Eth->DmaMapping);
++    Eth->PciIo->FreeBuffer (
++                  Eth->PciIo,
++                  EFI_SIZE_TO_PAGES (sizeof (RP1_ETH_DMA_AREA)),
++                  Eth->Dma
++                  );
++  }
++
++  if (Eth->ExitBootServicesEvent != NULL) {
++    gBS->CloseEvent (Eth->ExitBootServicesEvent);
++  }
++
++  if (Eth->Snp.WaitForPacket != NULL) {
++    gBS->CloseEvent (Eth->Snp.WaitForPacket);
++  }
++
++  if (Eth->DevicePath != NULL) {
++    FreePool (Eth->DevicePath);
++  }
++
++  FreePool (Eth);
++}
++
++/**
++  Fill in the SNP and AIP instances.
++**/
++STATIC
++VOID
++Rp1EthInitializeProtocols (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  EFI_SIMPLE_NETWORK_MODE  *Mode;
++
++  CopyMem (&Eth->Snp, &mRp1EthSnpTemplate, sizeof (Eth->Snp));
++  CopyMem (&Eth->Aip, &mRp1EthAipTemplate, sizeof (Eth->Aip));
++
++  Mode          = &Eth->SnpMode;
++  Eth->Snp.Mode = Mode;
++
++  Mode->State             = EfiSimpleNetworkStopped;
++  Mode->HwAddressSize     = RP1_ETH_ADDRESS_SIZE;
++  Mode->MediaHeaderSize   = RP1_ETH_HEADER_SIZE;
++  Mode->MaxPacketSize     = RP1_ETH_MTU;
++  Mode->ReceiveFilterMask = EFI_SIMPLE_NETWORK_RECEIVE_UNICAST |
++                            EFI_SIMPLE_NETWORK_RECEIVE_MULTICAST |
++                            EFI_SIMPLE_NETWORK_RECEIVE_BROADCAST |
++                            EFI_SIMPLE_NETWORK_RECEIVE_PROMISCUOUS |
++                            EFI_SIMPLE_NETWORK_RECEIVE_PROMISCUOUS_MULTICAST;
++  Mode->MaxMCastFilterCount   = RP1_ETH_MAX_MCAST_FILTERS;
++  Mode->IfType                = RP1_ETH_IF_TYPE_ETHERNET;
++  Mode->MacAddressChangeable  = TRUE;
++  Mode->MultipleTxSupported   = TRUE;
++  Mode->MediaPresentSupported = TRUE;
++
++  SetMem (&Mode->BroadcastAddress, RP1_ETH_ADDRESS_SIZE, 0xff);
++  CopyMem (&Mode->PermanentAddress, &Eth->Platform->MacAddress, RP1_ETH_ADDRESS_SIZE);
++  CopyMem (&Mode->CurrentAddress, &Eth->Platform->MacAddress, RP1_ETH_ADDRESS_SIZE);
++}
++
++/**
++  Create the device path of the network interface: that of RP1, followed by the
++  MAC address.
++**/
++STATIC
++EFI_STATUS
++Rp1EthCreateDevicePath (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  EFI_STATUS                Status;
++  EFI_DEVICE_PATH_PROTOCOL  *ParentPath;
++  MAC_ADDR_DEVICE_PATH      Node;
++
++  Status = gBS->HandleProtocol (
++                  Eth->ControllerHandle,
++                  &gEfiDevicePathProtocolGuid,
++                  (VOID **)&ParentPath
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  ZeroMem (&Node, sizeof (Node));
++  Node.Header.Type    = MESSAGING_DEVICE_PATH;
++  Node.Header.SubType = MSG_MAC_ADDR_DP;
++  SetDevicePathNodeLength (&Node.Header, sizeof (Node));
++  CopyMem (&Node.MacAddress, &Eth->SnpMode.PermanentAddress, RP1_ETH_ADDRESS_SIZE);
++  Node.IfType = Eth->SnpMode.IfType;
++
++  Eth->DevicePath = AppendDevicePathNode (ParentPath, &Node.Header);
++
++  return (Eth->DevicePath == NULL) ? EFI_OUT_OF_RESOURCES : EFI_SUCCESS;
++}
++
++/**
++  Starts the Ethernet controller, and creates a child for its network interface.
++
++  @param[in] This                 Protocol instance.
++  @param[in] ControllerHandle     Controller to start.
++  @param[in] RemainingDevicePath  Ignored.
++
++  @retval EFI_SUCCESS  The controller was started.
++  @return              The controller could not be started.
++
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthDriverBindingStart (
++  IN EFI_DRIVER_BINDING_PROTOCOL  *This,
++  IN EFI_HANDLE                   ControllerHandle,
++  IN EFI_DEVICE_PATH_PROTOCOL     *RemainingDevicePath  OPTIONAL
++  )
++{
++  EFI_STATUS        Status;
++  RP1_BUS_PROTOCOL  *Rp1Bus;
++  RP1_ETH_DATA      *Eth;
++
++  Status = gBS->OpenProtocol (
++                  ControllerHandle,
++                  &gRp1BusProtocolGuid,
++                  (VOID **)&Rp1Bus,
++                  This->DriverBindingHandle,
++                  ControllerHandle,
++                  EFI_OPEN_PROTOCOL_BY_DRIVER
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Eth = AllocateZeroPool (sizeof (*Eth));
++  if (Eth == NULL) {
++    Status = EFI_OUT_OF_RESOURCES;
++    goto CloseBus;
++  }
++
++  Eth->Signature        = RP1_ETH_SIGNATURE;
++  Eth->ControllerHandle = ControllerHandle;
++  Eth->Rp1Base          = Rp1Bus->GetPeripheralBase (Rp1Bus);
++  Eth->Mac              = (UINTN)Eth->Rp1Base + RP1_ETH_BASE;
++
++  Status = gBS->LocateProtocol (&gRp1EthernetPlatformProtocolGuid, NULL, (VOID **)&Eth->Platform);
++  if (!EFI_ERROR (Status)) {
++    //
++    // The PCI device belongs to Rp1BusDxe, which has enabled bus mastering.
++    //
++    Status = gBS->OpenProtocol (
++                    ControllerHandle,
++                    &gEfiPciIoProtocolGuid,
++                    (VOID **)&Eth->PciIo,
++                    This->DriverBindingHandle,
++                    ControllerHandle,
++                    EFI_OPEN_PROTOCOL_GET_PROTOCOL
++                    );
++  }
++
++  if (EFI_ERROR (Status)) {
++    goto FreeContext;
++  }
++
++  Rp1EthInitializeProtocols (Eth);
++
++  Status = Rp1EthCreateDevicePath (Eth);
++  if (EFI_ERROR (Status)) {
++    goto FreeContext;
++  }
++
++  Status = Rp1ClockEnableEthernet (Eth->Rp1Base);
++  if (!EFI_ERROR (Status)) {
++    Status = GemProbe (Eth);
++  }
++
++  if (!EFI_ERROR (Status)) {
++    Status = PhyInitialize (Eth);
++  }
++
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "RP1 Ethernet: Failed to initialize the hardware. Status=%r\n", Status));
++    goto FreeContext;
++  }
++
++  Eth->LinkDownTime = Rp1EthGetTimeNs ();
++
++  Status = Rp1EthAllocateDma (Eth);
++  if (EFI_ERROR (Status)) {
++    goto FreeContext;
++  }
++
++  Status = gBS->CreateEvent (
++                  EVT_NOTIFY_WAIT,
++                  TPL_NOTIFY,
++                  Rp1EthWaitForPacket,
++                  Eth,
++                  &Eth->Snp.WaitForPacket
++                  );
++  if (EFI_ERROR (Status)) {
++    goto FreeContext;
++  }
++
++  Status = gBS->CreateEventEx (
++                  EVT_NOTIFY_SIGNAL,
++                  TPL_CALLBACK,
++                  Rp1EthExitBootServices,
++                  Eth,
++                  &gEfiEventExitBootServicesGuid,
++                  &Eth->ExitBootServicesEvent
++                  );
++  if (EFI_ERROR (Status)) {
++    goto FreeContext;
++  }
++
++  Status = gBS->InstallMultipleProtocolInterfaces (
++                  &Eth->ChildHandle,
++                  &gEfiDevicePathProtocolGuid,
++                  Eth->DevicePath,
++                  &gEfiSimpleNetworkProtocolGuid,
++                  &Eth->Snp,
++                  &gEfiAdapterInformationProtocolGuid,
++                  &Eth->Aip,
++                  NULL
++                  );
++  if (EFI_ERROR (Status)) {
++    goto FreeContext;
++  }
++
++  Status = gBS->OpenProtocol (
++                  ControllerHandle,
++                  &gRp1BusProtocolGuid,
++                  (VOID **)&Rp1Bus,
++                  This->DriverBindingHandle,
++                  Eth->ChildHandle,
++                  EFI_OPEN_PROTOCOL_BY_CHILD_CONTROLLER
++                  );
++  if (EFI_ERROR (Status)) {
++    goto UninstallProtocols;
++  }
++
++  return EFI_SUCCESS;
++
++UninstallProtocols:
++  gBS->UninstallMultipleProtocolInterfaces (
++         Eth->ChildHandle,
++         &gEfiDevicePathProtocolGuid,
++         Eth->DevicePath,
++         &gEfiSimpleNetworkProtocolGuid,
++         &Eth->Snp,
++         &gEfiAdapterInformationProtocolGuid,
++         &Eth->Aip,
++         NULL
++         );
++
++FreeContext:
++  Rp1EthFree (Eth);
++
++CloseBus:
++  gBS->CloseProtocol (
++         ControllerHandle,
++         &gRp1BusProtocolGuid,
++         This->DriverBindingHandle,
++         ControllerHandle
++         );
++
++  return Status;
++}
++
++/**
++  Removes the network interface, and stops the Ethernet controller.
++**/
++STATIC
++EFI_STATUS
++Rp1EthStopChild (
++  IN EFI_DRIVER_BINDING_PROTOCOL  *This,
++  IN EFI_HANDLE                   ControllerHandle,
++  IN EFI_HANDLE                   ChildHandle
++  )
++{
++  EFI_STATUS                   Status;
++  EFI_SIMPLE_NETWORK_PROTOCOL  *Snp;
++  RP1_BUS_PROTOCOL             *Rp1Bus;
++  RP1_ETH_DATA                 *Eth;
++  EFI_TPL                      OldTpl;
++
++  Status = gBS->OpenProtocol (
++                  ChildHandle,
++                  &gEfiSimpleNetworkProtocolGuid,
++                  (VOID **)&Snp,
++                  This->DriverBindingHandle,
++                  ControllerHandle,
++                  EFI_OPEN_PROTOCOL_GET_PROTOCOL
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Eth = RP1_ETH_FROM_SNP (Snp);
++
++  gBS->CloseProtocol (
++         ControllerHandle,
++         &gRp1BusProtocolGuid,
++         This->DriverBindingHandle,
++         ChildHandle
++         );
++
++  Status = gBS->UninstallMultipleProtocolInterfaces (
++                  ChildHandle,
++                  &gEfiDevicePathProtocolGuid,
++                  Eth->DevicePath,
++                  &gEfiSimpleNetworkProtocolGuid,
++                  &Eth->Snp,
++                  &gEfiAdapterInformationProtocolGuid,
++                  &Eth->Aip,
++                  NULL
++                  );
++  if (EFI_ERROR (Status)) {
++    gBS->OpenProtocol (
++           ControllerHandle,
++           &gRp1BusProtocolGuid,
++           (VOID **)&Rp1Bus,
++           This->DriverBindingHandle,
++           ChildHandle,
++           EFI_OPEN_PROTOCOL_BY_CHILD_CONTROLLER
++           );
++    return Status;
++  }
++
++  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
++  if (Eth->SnpMode.State == EfiSimpleNetworkInitialized) {
++    GemStop (Eth);
++  }
++
++  gBS->RestoreTPL (OldTpl);
++
++  Rp1EthFree (Eth);
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Stops the Ethernet controller.
++
++  @param[in] This               Protocol instance.
++  @param[in] ControllerHandle   Controller to stop.
++  @param[in] NumberOfChildren   Number of children to stop, or 0 to stop the
++                                controller itself.
++  @param[in] ChildHandleBuffer  Children to stop.
++
++  @retval EFI_SUCCESS       The children, or the controller, were stopped.
++  @retval EFI_DEVICE_ERROR  A child could not be stopped.
++
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthDriverBindingStop (
++  IN EFI_DRIVER_BINDING_PROTOCOL  *This,
++  IN EFI_HANDLE                   ControllerHandle,
++  IN UINTN                        NumberOfChildren,
++  IN EFI_HANDLE                   *ChildHandleBuffer  OPTIONAL
++  )
++{
++  EFI_STATUS  Status;
++  UINTN       Index;
++
++  if (NumberOfChildren == 0) {
++    return gBS->CloseProtocol (
++                  ControllerHandle,
++                  &gRp1BusProtocolGuid,
++                  This->DriverBindingHandle,
++                  ControllerHandle
++                  );
++  }
++
++  for (Index = 0; Index < NumberOfChildren; Index++) {
++    Status = Rp1EthStopChild (This, ControllerHandle, ChildHandleBuffer[Index]);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((DEBUG_ERROR, "RP1 Ethernet: Failed to stop. Status=%r\n", Status));
++      return EFI_DEVICE_ERROR;
++    }
++  }
++
++  return EFI_SUCCESS;
++}
++
++EFI_DRIVER_BINDING_PROTOCOL  mRp1EthDriverBinding = {
++  Rp1EthDriverBindingSupported,
++  Rp1EthDriverBindingStart,
++  Rp1EthDriverBindingStop,
++  RP1_ETH_VERSION,
++  NULL,
++  NULL
++};
++
++/**
++  The entry point of the driver.
++**/
++EFI_STATUS
++EFIAPI
++Rp1EthDxeEntryPoint (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  return EfiLibInstallDriverBindingComponentName2 (
++           ImageHandle,
++           SystemTable,
++           &mRp1EthDriverBinding,
++           ImageHandle,
++           &mRp1EthComponentName,
++           &mRp1EthComponentName2
++           );
++}
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Gem.c b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Gem.c
+new file mode 100644
+index 0000000..f3fb1bd
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Gem.c
+@@ -0,0 +1,715 @@
++/** @file
++ *
++ *  Cadence GEM: MDIO, frame filtering and DMA.
++ *
++ *  The MAC is polled: all of its interrupts are disabled.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/IoLib.h>
++#include <Library/TimerLib.h>
++#include <Rp1.h>
++
++#include "Rp1EthDxe.h"
++
++#define GEM_MDIO_TIMEOUT_US   1000
++#define GEM_DRAIN_TIMEOUT_US  10000
++#define GEM_POLL_INTERVAL_US  10
++
++STATIC
++UINT32
++GemRead (
++  IN RP1_ETH_DATA  *Eth,
++  IN UINTN         Register
++  )
++{
++  return MmioRead32 (Eth->Mac + Register);
++}
++
++STATIC
++VOID
++GemWrite (
++  IN RP1_ETH_DATA  *Eth,
++  IN UINTN         Register,
++  IN UINT32        Value
++  )
++{
++  MmioWrite32 (Eth->Mac + Register, Value);
++}
++
++/**
++  Get the address by which the MAC accesses a part of the DMA area.
++**/
++STATIC
++UINT64
++GemDeviceAddress (
++  IN RP1_ETH_DATA    *Eth,
++  IN CONST VOID      *Pointer
++  )
++{
++  return Eth->DmaDeviceAddress + ((UINTN)Pointer - (UINTN)Eth->Dma);
++}
++
++/**
++  Wait for the MDIO bus to be idle.
++**/
++STATIC
++EFI_STATUS
++GemMdioWait (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  UINTN  Elapsed;
++
++  for (Elapsed = 0; Elapsed < GEM_MDIO_TIMEOUT_US; Elapsed += GEM_POLL_INTERVAL_US) {
++    if ((GemRead (Eth, GEM_NSR) & GEM_NSR_IDLE) != 0) {
++      return EFI_SUCCESS;
++    }
++
++    MicroSecondDelay (GEM_POLL_INTERVAL_US);
++  }
++
++  DEBUG ((DEBUG_ERROR, "%a: MDIO timeout\n", __func__));
++  return EFI_TIMEOUT;
++}
++
++EFI_STATUS
++GemMdioRead (
++  IN  RP1_ETH_DATA  *Eth,
++  IN  UINT32        PhyAddress,
++  IN  UINT32        Register,
++  OUT UINT16        *Value
++  )
++{
++  EFI_STATUS  Status;
++
++  Status = GemMdioWait (Eth);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  GemWrite (
++    Eth,
++    GEM_MAN,
++    GEM_MAN_SOF | GEM_MAN_READ | GEM_MAN_CODE |
++    (PhyAddress << GEM_MAN_PHYA_SHIFT) |
++    (Register << GEM_MAN_REGA_SHIFT)
++    );
++
++  Status = GemMdioWait (Eth);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  *Value = (UINT16)GemRead (Eth, GEM_MAN);
++
++  return EFI_SUCCESS;
++}
++
++EFI_STATUS
++GemMdioWrite (
++  IN RP1_ETH_DATA  *Eth,
++  IN UINT32        PhyAddress,
++  IN UINT32        Register,
++  IN UINT16        Value
++  )
++{
++  EFI_STATUS  Status;
++
++  Status = GemMdioWait (Eth);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  GemWrite (
++    Eth,
++    GEM_MAN,
++    GEM_MAN_SOF | GEM_MAN_WRITE | GEM_MAN_CODE |
++    (PhyAddress << GEM_MAN_PHYA_SHIFT) |
++    (Register << GEM_MAN_REGA_SHIFT) |
++    Value
++    );
++
++  return GemMdioWait (Eth);
++}
++
++/**
++  Get the network configuration for the current link and receive filters.
++**/
++STATIC
++UINT32
++GemGetNetworkConfig (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  UINT32  Config;
++  UINT32  Filters;
++
++  //
++  // RP1's peripheral clock is 200 MHz, which gives a 2.08 MHz MDC.
++  //
++  Config = (GEM_NCFGR_CLK_DIV96 << GEM_NCFGR_CLK_SHIFT) | GEM_NCFGR_BIG | GEM_NCFGR_DRFCS;
++
++  switch (GEM_DCFG1_DBWDEF (GemRead (Eth, GEM_DCFG1))) {
++    case 4:
++      Config |= GEM_NCFGR_DBW128 << GEM_NCFGR_DBW_SHIFT;
++      break;
++
++    case 2:
++      Config |= GEM_NCFGR_DBW64 << GEM_NCFGR_DBW_SHIFT;
++      break;
++
++    default:
++      Config |= GEM_NCFGR_DBW32 << GEM_NCFGR_DBW_SHIFT;
++      break;
++  }
++
++  if (Eth->Link.Up) {
++    if (Eth->Link.Mbps == 1000) {
++      Config |= GEM_NCFGR_GBE;
++    } else if (Eth->Link.Mbps == 100) {
++      Config |= GEM_NCFGR_SPD;
++    }
++
++    if (Eth->Link.FullDuplex) {
++      Config |= GEM_NCFGR_FD;
++    }
++  }
++
++  Filters = Eth->SnpMode.ReceiveFilterSetting;
++
++  if ((Filters & EFI_SIMPLE_NETWORK_RECEIVE_PROMISCUOUS) != 0) {
++    Config |= GEM_NCFGR_CAF;
++  }
++
++  if ((Filters & EFI_SIMPLE_NETWORK_RECEIVE_BROADCAST) == 0) {
++    Config |= GEM_NCFGR_NBC;
++  }
++
++  if ((Filters & (EFI_SIMPLE_NETWORK_RECEIVE_MULTICAST |
++                  EFI_SIMPLE_NETWORK_RECEIVE_PROMISCUOUS_MULTICAST)) != 0)
++  {
++    Config |= GEM_NCFGR_MTI;
++  }
++
++  return Config;
++}
++
++/**
++  Get the bit of the multicast hash table that an address maps to: each bit of
++  the index is the XOR of every sixth bit of the address.
++**/
++STATIC
++UINTN
++GemHashIndex (
++  IN CONST EFI_MAC_ADDRESS  *Address
++  )
++{
++  UINT64  Bits;
++  UINTN   Index;
++  UINTN   Byte;
++
++  Bits = 0;
++  for (Byte = 0; Byte < 6; Byte++) {
++    Bits |= LShiftU64 (Address->Addr[Byte], Byte * 8);
++  }
++
++  for (Index = 0; Bits != 0; Bits = RShiftU64 (Bits, 6)) {
++    Index ^= (UINTN)(Bits & 0x3f);
++  }
++
++  return Index;
++}
++
++/**
++  Apply the station address in the SNP mode, if unicast frames are enabled.
++**/
++STATIC
++VOID
++GemSetStationAddress (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  CONST UINT8  *Addr;
++
++  Addr = Eth->SnpMode.CurrentAddress.Addr;
++
++  //
++  // Writing the bottom disables the filter, writing the top enables it.
++  //
++  GemWrite (Eth, GEM_SA1B, Addr[0] | (Addr[1] << 8) | (Addr[2] << 16) | ((UINT32)Addr[3] << 24));
++  if ((Eth->SnpMode.ReceiveFilterSetting & EFI_SIMPLE_NETWORK_RECEIVE_UNICAST) != 0) {
++    GemWrite (Eth, GEM_SA1T, Addr[4] | (Addr[5] << 8));
++  }
++}
++
++/**
++  Apply the station address and receive filters in the SNP mode.
++**/
++VOID
++GemSetReceiveFilters (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  UINT32  Hash[2];
++  UINTN   Index;
++  UINTN   Bit;
++
++  Hash[0] = 0;
++  Hash[1] = 0;
++
++  if ((Eth->SnpMode.ReceiveFilterSetting & EFI_SIMPLE_NETWORK_RECEIVE_PROMISCUOUS_MULTICAST) != 0) {
++    Hash[0] = MAX_UINT32;
++    Hash[1] = MAX_UINT32;
++  } else if ((Eth->SnpMode.ReceiveFilterSetting & EFI_SIMPLE_NETWORK_RECEIVE_MULTICAST) != 0) {
++    for (Index = 0; Index < Eth->SnpMode.MCastFilterCount; Index++) {
++      Bit                  = GemHashIndex (&Eth->SnpMode.MCastFilter[Index]);
++      Hash[Bit / 32] |= 1U << (Bit % 32);
++    }
++  }
++
++  GemWrite (Eth, GEM_HRB, Hash[0]);
++  GemWrite (Eth, GEM_HRT, Hash[1]);
++  GemWrite (Eth, GEM_NCFGR, GemGetNetworkConfig (Eth));
++  GemSetStationAddress (Eth);
++}
++
++/**
++  Give all receive buffers to the MAC, and empty the transmit ring.
++**/
++STATIC
++VOID
++GemInitializeRings (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  UINTN           Index;
++  UINT64          Address;
++  GEM_DESCRIPTOR  *Desc;
++
++  for (Index = 0; Index < RP1_ETH_RX_DESC_COUNT; Index++) {
++    Desc           = &Eth->Dma->RxRing[Index];
++    Address        = GemDeviceAddress (Eth, Eth->Dma->RxBuffer[Index]);
++    Desc->Ctrl     = 0;
++    Desc->AddrHigh = (UINT32)RShiftU64 (Address, 32);
++    Desc->Reserved = 0;
++    Desc->Addr     = (UINT32)Address |
++                     ((Index == RP1_ETH_RX_DESC_COUNT - 1) ? GEM_RX_ADDR_WRAP : 0);
++  }
++
++  for (Index = 0; Index < RP1_ETH_TX_DESC_COUNT; Index++) {
++    Desc           = &Eth->Dma->TxRing[Index];
++    Address        = GemDeviceAddress (Eth, Eth->Dma->TxBuffer[Index]);
++    Desc->Addr     = (UINT32)Address;
++    Desc->AddrHigh = (UINT32)RShiftU64 (Address, 32);
++    Desc->Reserved = 0;
++    Desc->Ctrl     = GEM_TX_CTRL_USED |
++                     ((Index == RP1_ETH_TX_DESC_COUNT - 1) ? GEM_TX_CTRL_WRAP : 0);
++  }
++
++  //
++  // The unused queues get a ring of one descriptor that the MAC doesn't own.
++  //
++  Eth->Dma->IdleRx.Ctrl     = 0;
++  Eth->Dma->IdleRx.AddrHigh = 0;
++  Eth->Dma->IdleRx.Reserved = 0;
++  Eth->Dma->IdleRx.Addr     = GEM_RX_ADDR_USED | GEM_RX_ADDR_WRAP;
++  Eth->Dma->IdleTx.Addr     = 0;
++  Eth->Dma->IdleTx.AddrHigh = 0;
++  Eth->Dma->IdleTx.Reserved = 0;
++  Eth->Dma->IdleTx.Ctrl     = GEM_TX_CTRL_USED | GEM_TX_CTRL_WRAP | GEM_TX_CTRL_LAST;
++
++  Eth->RxNext    = 0;
++  Eth->TxNext    = 0;
++  Eth->TxDirty   = 0;
++  Eth->TxPending = 0;
++
++  MemoryFence ();
++}
++
++/**
++  Get the mask of the priority queues, besides queue 0, that the MAC has.
++**/
++STATIC
++UINT32
++GemGetExtraQueues (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  return GEM_DCFG6_QUEUES (GemRead (Eth, GEM_DCFG6));
++}
++
++/**
++  Reset the MAC, leaving only the MDIO interface enabled.
++**/
++STATIC
++VOID
++GemReset (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  UINT32  Queues;
++  UINTN   Queue;
++
++  GemWrite (Eth, GEM_NCR, GEM_NCR_MPE);
++  GemWrite (Eth, GEM_NCR, GEM_NCR_MPE | GEM_NCR_CLRSTAT);
++  GemWrite (Eth, GEM_TSR, MAX_UINT32);
++  GemWrite (Eth, GEM_RSR, MAX_UINT32);
++
++  GemWrite (Eth, GEM_IDR, MAX_UINT32);
++  GemWrite (Eth, GEM_ISR, MAX_UINT32);
++
++  Queues = GemGetExtraQueues (Eth);
++  for (Queue = 1; Queue < GEM_MAX_QUEUES; Queue++) {
++    if ((Queues & (1U << Queue)) != 0) {
++      GemWrite (Eth, GEM_QUEUE_IDR (Queue), MAX_UINT32);
++      GemWrite (Eth, GEM_QUEUE_ISR (Queue), MAX_UINT32);
++    }
++  }
++
++  if (Eth->DmaRunning) {
++    Eth->DmaRunning = FALSE;
++
++    //
++    // Let any outstanding bus transactions complete.
++    //
++    MicroSecondDelay (100);
++  }
++}
++
++/**
++  Bring the MAC to a known state, with a working MDIO interface.
++
++  @retval EFI_SUCCESS      The MAC is ready.
++  @retval EFI_UNSUPPORTED  This is not a supported MAC.
++
++**/
++EFI_STATUS
++GemProbe (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  UINT32  Config6;
++
++  Config6 = GemRead (Eth, GEM_DCFG6);
++
++  DEBUG ((
++    DEBUG_INFO,
++    "RP1 Ethernet: GEM id 0x%08x, DCFG1 0x%08x, DCFG6 0x%08x\n",
++    GemRead (Eth, GEM_MID),
++    GemRead (Eth, GEM_DCFG1),
++    Config6
++    ));
++
++  //
++  // Only the 64-bit descriptor format is implemented. This also catches a
++  // MAC that isn't responding, except if it reads as all ones.
++  //
++  if ((Config6 == MAX_UINT32) || ((Config6 & GEM_DCFG6_DAW64) == 0)) {
++    return EFI_UNSUPPORTED;
++  }
++
++  GemReset (Eth);
++
++  //
++  // The transmit clock follows the speed that the MAC is configured for, unless
++  // it is overridden.
++  //
++  MmioWrite32 (
++    (UINTN)Eth->Rp1Base + RP1_ETH_CFG_BASE + RP1_ETH_CFG_CLKGEN + RP1_ATOMIC_CLR,
++    RP1_ETH_CFG_CLKGEN_KILL | RP1_ETH_CFG_CLKGEN_SPEED_OVERRIDE_EN
++    );
++  MmioWrite32 (
++    (UINTN)Eth->Rp1Base + RP1_ETH_CFG_BASE + RP1_ETH_CFG_CLKGEN + RP1_ATOMIC_SET,
++    RP1_ETH_CFG_CLKGEN_ENABLE
++    );
++
++  GemWrite (Eth, GEM_USRIO, GEM_USRIO_RGMII);
++  GemWrite (Eth, GEM_NCFGR, GemGetNetworkConfig (Eth));
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Configure the MAC for the current link, and if it is up, start receiving and
++  transmitting. Frames that were in flight are lost.
++**/
++VOID
++GemStart (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  UINT32  Queues;
++  UINTN   Queue;
++  UINT64  Address;
++
++  GemReset (Eth);
++  GemInitializeRings (Eth);
++
++  GemWrite (Eth, GEM_USRIO, GEM_USRIO_RGMII);
++  GemSetReceiveFilters (Eth);
++
++  //
++  // RP1 can't handle longer bursts than 16 beats.
++  //
++  GemWrite (
++    Eth,
++    GEM_DMACFG,
++    GEM_DMACFG_FBLDO_INCR16 | GEM_DMACFG_RXBMS_FULL | GEM_DMACFG_TXPBMS_FULL |
++    ((RP1_ETH_BUFFER_SIZE / 64) << GEM_DMACFG_RXBS_SHIFT) |
++    GEM_DMACFG_ADDR64
++    );
++  GemWrite (Eth, GEM_PBUFRXCUT, 0);
++
++  //
++  // The upper halves are shared by all queues. All rings are in the same
++  // allocation, which is below 4 GB.
++  //
++  Address = GemDeviceAddress (Eth, Eth->Dma->RxRing);
++  GemWrite (Eth, GEM_RBQPH, (UINT32)RShiftU64 (Address, 32));
++  GemWrite (Eth, GEM_RBQP, (UINT32)Address);
++  Address = GemDeviceAddress (Eth, Eth->Dma->TxRing);
++  GemWrite (Eth, GEM_TBQPH, (UINT32)RShiftU64 (Address, 32));
++  GemWrite (Eth, GEM_TBQP, (UINT32)Address);
++
++  Queues = GemGetExtraQueues (Eth);
++  for (Queue = 1; Queue < GEM_MAX_QUEUES; Queue++) {
++    if ((Queues & (1U << Queue)) != 0) {
++      GemWrite (Eth, GEM_QUEUE_RBQS (Queue), RP1_ETH_BUFFER_SIZE / 64);
++      GemWrite (Eth, GEM_QUEUE_RBQP (Queue), (UINT32)GemDeviceAddress (Eth, &Eth->Dma->IdleRx));
++      GemWrite (Eth, GEM_QUEUE_TBQP (Queue), (UINT32)GemDeviceAddress (Eth, &Eth->Dma->IdleTx));
++    }
++  }
++
++  if (Eth->Link.Up) {
++    Eth->DmaRunning = TRUE;
++    GemWrite (Eth, GEM_NCR, GEM_NCR_MPE | GEM_NCR_RE | GEM_NCR_TE);
++  }
++}
++
++/**
++  Stop receiving and transmitting. The MAC doesn't access memory after this.
++**/
++VOID
++GemStop (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  UINTN  Elapsed;
++
++  if (Eth->DmaRunning) {
++    //
++    // Let the queued frames out.
++    //
++    GemWrite (Eth, GEM_NCR, GEM_NCR_MPE | GEM_NCR_TE);
++
++    for (Elapsed = 0; Elapsed < GEM_DRAIN_TIMEOUT_US; Elapsed += GEM_POLL_INTERVAL_US) {
++      GemPoll (Eth);
++      if (Eth->TxPending == 0) {
++        break;
++      }
++
++      MicroSecondDelay (GEM_POLL_INTERVAL_US);
++    }
++
++    GemWrite (Eth, GEM_NCR, GEM_NCR_MPE | GEM_NCR_TE | GEM_NCR_THALT);
++
++    for (Elapsed = 0; Elapsed < GEM_DRAIN_TIMEOUT_US; Elapsed += GEM_POLL_INTERVAL_US) {
++      if ((GemRead (Eth, GEM_TSR) & GEM_TSR_TGO) == 0) {
++        break;
++      }
++
++      MicroSecondDelay (GEM_POLL_INTERVAL_US);
++    }
++  }
++
++  GemReset (Eth);
++}
++
++/**
++  Check whether there is a received frame.
++**/
++BOOLEAN
++GemReceivePending (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  return Eth->DmaRunning &&
++         ((Eth->Dma->RxRing[Eth->RxNext].Addr & GEM_RX_ADDR_USED) != 0);
++}
++
++/**
++  Get the next received frame.
++
++  @param[in]     Eth     Driver context.
++  @param[in,out] Size    On input, the size of Buffer. On output, the size of
++                         the frame.
++  @param[out]    Buffer  The frame.
++
++  @retval EFI_SUCCESS           A frame was received.
++  @retval EFI_NOT_READY         There is no frame.
++  @retval EFI_BUFFER_TOO_SMALL  Buffer is too small. The frame was dropped.
++
++**/
++EFI_STATUS
++GemReceive (
++  IN     RP1_ETH_DATA  *Eth,
++  IN OUT UINTN         *Size,
++  OUT    VOID          *Buffer
++  )
++{
++  GEM_DESCRIPTOR  *Desc;
++  UINT32          Ctrl;
++  UINTN           Length;
++  EFI_STATUS      Status;
++
++  Status = EFI_NOT_READY;
++
++  while ((Status == EFI_NOT_READY) && GemReceivePending (Eth)) {
++    //
++    // Don't read the rest of the descriptor or the frame before the ownership.
++    //
++    MemoryFence ();
++
++    Desc   = &Eth->Dma->RxRing[Eth->RxNext];
++    Ctrl   = Desc->Ctrl;
++    Length = Ctrl & GEM_RX_CTRL_LENGTH_MASK;
++
++    //
++    // The buffers are larger than any frame that the MAC accepts, so a frame
++    // that spans several of them is not valid.
++    //
++    if (((Ctrl & (GEM_RX_CTRL_SOF | GEM_RX_CTRL_EOF)) == (GEM_RX_CTRL_SOF | GEM_RX_CTRL_EOF)) &&
++        (Length >= RP1_ETH_HEADER_SIZE) &&
++        (Length <= RP1_ETH_BUFFER_SIZE))
++    {
++      if (Length <= *Size) {
++        CopyMem (Buffer, Eth->Dma->RxBuffer[Eth->RxNext], Length);
++        Status = EFI_SUCCESS;
++      } else {
++        Status = EFI_BUFFER_TOO_SMALL;
++      }
++
++      *Size = Length;
++    }
++
++    //
++    // Give the buffer back to the MAC.
++    //
++    Desc->Ctrl = 0;
++    MemoryFence ();
++    Desc->Addr &= ~(UINT32)GEM_RX_ADDR_USED;
++
++    Eth->RxNext = (Eth->RxNext + 1) % RP1_ETH_RX_DESC_COUNT;
++  }
++
++  return Status;
++}
++
++/**
++  Get the buffer for the next frame to transmit, which is RP1_ETH_BUFFER_SIZE
++  long.
++
++  @return  The buffer, or NULL if the transmit ring is full.
++
++**/
++UINT8 *
++GemTransmitBuffer (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  if (Eth->TxPending == RP1_ETH_TX_DESC_COUNT) {
++    return NULL;
++  }
++
++  return Eth->Dma->TxBuffer[Eth->TxNext];
++}
++
++/**
++  Transmit the frame in the buffer returned by GemTransmitBuffer ().
++**/
++VOID
++GemTransmit (
++  IN RP1_ETH_DATA  *Eth,
++  IN UINTN         Size
++  )
++{
++  GEM_DESCRIPTOR  *Desc;
++
++  ASSERT (Eth->DmaRunning);
++  ASSERT (Size <= RP1_ETH_BUFFER_SIZE);
++
++  //
++  // The MAC must see the frame before the ownership change, and both of them
++  // before the start command.
++  //
++  Desc = &Eth->Dma->TxRing[Eth->TxNext];
++  MemoryFence ();
++  Desc->Ctrl = ((UINT32)Size & GEM_TX_CTRL_LENGTH_MASK) | GEM_TX_CTRL_LAST |
++               ((Eth->TxNext == RP1_ETH_TX_DESC_COUNT - 1) ? GEM_TX_CTRL_WRAP : 0);
++  MemoryFence ();
++
++  Eth->TxNext = (Eth->TxNext + 1) % RP1_ETH_TX_DESC_COUNT;
++  Eth->TxPending++;
++
++  GemWrite (Eth, GEM_NCR, GEM_NCR_MPE | GEM_NCR_RE | GEM_NCR_TE | GEM_NCR_TSTART);
++}
++
++/**
++  Reclaim the descriptors of transmitted frames, and recover from errors.
++**/
++VOID
++GemPoll (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  UINT32  TxStatus;
++  UINT32  RxStatus;
++
++  if (!Eth->DmaRunning) {
++    return;
++  }
++
++  TxStatus = GemRead (Eth, GEM_TSR);
++  RxStatus = GemRead (Eth, GEM_RSR);
++  GemWrite (Eth, GEM_TSR, TxStatus);
++  GemWrite (Eth, GEM_RSR, RxStatus);
++
++  if (((TxStatus & (GEM_TSR_RLE | GEM_TSR_TFC | GEM_TSR_UND | GEM_TSR_HRESP)) != 0) ||
++      ((RxStatus & GEM_RSR_HRESP) != 0))
++  {
++    //
++    // The MAC has stopped, at an unspecified place in the ring.
++    //
++    DEBUG ((
++      DEBUG_WARN,
++      "RP1 Ethernet: Restarting after an error (TSR 0x%x, RSR 0x%x)\n",
++      TxStatus,
++      RxStatus
++      ));
++    GemStart (Eth);
++    return;
++  }
++
++  while ((Eth->TxPending != 0) &&
++         ((Eth->Dma->TxRing[Eth->TxDirty].Ctrl & GEM_TX_CTRL_USED) != 0))
++  {
++    Eth->TxDirty = (Eth->TxDirty + 1) % RP1_ETH_TX_DESC_COUNT;
++    Eth->TxPending--;
++  }
++
++  //
++  // A start command is lost if it is issued just when the MAC finds the end of
++  // the queue.
++  //
++  if ((Eth->TxPending != 0) && ((TxStatus & GEM_TSR_TGO) == 0)) {
++    MemoryFence ();
++    GemWrite (Eth, GEM_NCR, GemRead (Eth, GEM_NCR) | GEM_NCR_TSTART);
++  }
++}
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/GemRegs.h b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/GemRegs.h
+new file mode 100644
+index 0000000..d70bf48
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/GemRegs.h
+@@ -0,0 +1,120 @@
++/** @file
++ *
++ *  Cadence Gigabit Ethernet MAC (GEM_GXL) registers.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#ifndef __GEM_REGS_H__
++#define __GEM_REGS_H__
++
++#define GEM_NCR                       0x000   // Network control
++#define GEM_NCR_RE                    BIT2    // Receive enable
++#define GEM_NCR_TE                    BIT3    // Transmit enable
++#define GEM_NCR_MPE                   BIT4    // Management port enable
++#define GEM_NCR_CLRSTAT               BIT5    // Clear statistics
++#define GEM_NCR_TSTART                BIT9    // Start transmission
++#define GEM_NCR_THALT                 BIT10   // Halt transmission
++
++#define GEM_NCFGR                     0x004   // Network configuration
++#define GEM_NCFGR_SPD                 BIT0    // 100 Mb/s
++#define GEM_NCFGR_FD                  BIT1    // Full duplex
++#define GEM_NCFGR_CAF                 BIT4    // Copy all frames
++#define GEM_NCFGR_NBC                 BIT5    // No broadcast
++#define GEM_NCFGR_MTI                 BIT6    // Multicast hash enable
++#define GEM_NCFGR_BIG                 BIT8    // Receive 1536 byte frames
++#define GEM_NCFGR_GBE                 BIT10   // 1000 Mb/s
++#define GEM_NCFGR_DRFCS               BIT17   // Discard receive FCS
++#define GEM_NCFGR_CLK_SHIFT           18      // MDC clock divider
++#define GEM_NCFGR_CLK_DIV96           5
++#define GEM_NCFGR_DBW_SHIFT           21      // Data bus width
++#define GEM_NCFGR_DBW32               0
++#define GEM_NCFGR_DBW64               1
++#define GEM_NCFGR_DBW128              2
++
++#define GEM_NSR                       0x008   // Network status
++#define GEM_NSR_IDLE                  BIT2    // MDIO idle
++
++#define GEM_USRIO                     0x00c   // User I/O
++#define GEM_USRIO_RGMII               BIT0
++
++#define GEM_DMACFG                    0x010   // DMA configuration
++#define GEM_DMACFG_FBLDO_INCR16       0x10    // Bursts of at most 16 beats
++#define GEM_DMACFG_RXBMS_FULL         (BIT9 | BIT8)
++#define GEM_DMACFG_TXPBMS_FULL        BIT10
++#define GEM_DMACFG_RXBS_SHIFT         16      // Receive buffer size, in 64 byte units
++#define GEM_DMACFG_ADDR64             BIT30   // 64-bit buffer descriptors
++
++#define GEM_TSR                       0x014   // Transmit status
++#define GEM_TSR_RLE                   BIT2    // Retry limit exceeded
++#define GEM_TSR_TGO                   BIT3    // Transmission active
++#define GEM_TSR_TFC                   BIT4    // Bus error
++#define GEM_TSR_UND                   BIT6    // Underrun
++#define GEM_TSR_HRESP                 BIT8    // Bus error
++
++#define GEM_RBQP                      0x018   // Receive queue base
++#define GEM_TBQP                      0x01c   // Transmit queue base
++
++#define GEM_RSR                       0x020   // Receive status
++#define GEM_RSR_HRESP                 BIT3    // Bus error
++
++#define GEM_ISR                       0x024   // Interrupt status
++#define GEM_IDR                       0x02c   // Interrupt disable
++
++#define GEM_MAN                       0x034   // PHY maintenance
++#define GEM_MAN_SOF                   BIT30
++#define GEM_MAN_READ                  BIT29
++#define GEM_MAN_WRITE                 BIT28
++#define GEM_MAN_PHYA_SHIFT            23
++#define GEM_MAN_REGA_SHIFT            18
++#define GEM_MAN_CODE                  BIT17
++
++#define GEM_PBUFRXCUT                 0x044   // Receive partial store and forward
++#define GEM_HRB                       0x080   // Hash register, bottom
++#define GEM_HRT                       0x084   // Hash register, top
++#define GEM_SA1B                      0x088   // Specific address 1, bottom
++#define GEM_SA1T                      0x08c   // Specific address 1, top
++#define GEM_MID                       0x0fc   // Module ID
++
++#define GEM_DCFG1                     0x280
++#define GEM_DCFG1_DBWDEF(Value)       (((Value) >> 25) & 0x7)
++#define GEM_DCFG6                     0x294
++#define GEM_DCFG6_QUEUES(Value)       ((Value) & 0xfe)
++#define GEM_DCFG6_DAW64               BIT23
++
++#define GEM_TBQPH                     0x4c8   // Upper 32 bits of all transmit queue bases
++#define GEM_RBQPH                     0x4d4   // Upper 32 bits of all receive queue bases
++
++//
++// Additional priority queues (1-7)
++//
++#define GEM_MAX_QUEUES                8
++#define GEM_QUEUE_ISR(Queue)          (0x400 + ((Queue) - 1) * 4)
++#define GEM_QUEUE_TBQP(Queue)         (0x440 + ((Queue) - 1) * 4)
++#define GEM_QUEUE_RBQP(Queue)         (0x480 + ((Queue) - 1) * 4)
++#define GEM_QUEUE_RBQS(Queue)         (0x4a0 + ((Queue) - 1) * 4)
++#define GEM_QUEUE_IDR(Queue)          (0x620 + ((Queue) - 1) * 4)
++
++//
++// Buffer descriptor, in the 64-bit addressing mode
++//
++typedef struct {
++  volatile UINT32    Addr;
++  volatile UINT32    Ctrl;
++  volatile UINT32    AddrHigh;
++  volatile UINT32    Reserved;
++} GEM_DESCRIPTOR;
++
++#define GEM_RX_ADDR_USED              BIT0    // Set by the MAC when it has filled the buffer
++#define GEM_RX_ADDR_WRAP              BIT1    // Last descriptor of the ring
++#define GEM_RX_CTRL_LENGTH_MASK       0xfff
++#define GEM_RX_CTRL_SOF               BIT14
++#define GEM_RX_CTRL_EOF               BIT15
++
++#define GEM_TX_CTRL_LENGTH_MASK       0x3fff
++#define GEM_TX_CTRL_LAST              BIT15   // Last buffer of the frame
++#define GEM_TX_CTRL_WRAP              BIT30   // Last descriptor of the ring
++#define GEM_TX_CTRL_USED              BIT31   // Set by the MAC when it has sent the frame
++
++#endif // __GEM_REGS_H__
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Phy.c b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Phy.c
+new file mode 100644
+index 0000000..a36376b
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Phy.c
+@@ -0,0 +1,328 @@
++/** @file
++ *
++ *  Ethernet PHY.
++ *
++ *  Everything uses the standard registers, except for the RGMII clock delays
++ *  and the speed of the link of Broadcom PHYs.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#include <Uefi.h>
++#include <Library/DebugLib.h>
++#include <Library/Rp1GpioLib.h>
++#include <Library/TimerLib.h>
++
++#include "Rp1EthDxe.h"
++
++#define PHY_COUNT                     32
++#define PHY_RESET_ASSERT_US           5000
++#define PHY_RESET_TIMEOUT_US          100000
++#define PHY_RESET_POLL_US             5000
++
++#define MII_BMCR                      0x00
++#define MII_BMCR_AN_ENABLE            BIT12
++#define MII_BMCR_AN_RESTART           BIT9
++#define MII_BMSR                      0x01
++#define MII_BMSR_AN_COMPLETE          BIT5
++#define MII_BMSR_LINK                 BIT2
++#define MII_PHYID1                    0x02
++#define MII_PHYID2                    0x03
++#define MII_ANAR                      0x04
++#define MII_ANLPAR                    0x05
++#define MII_AN_100_FULL               BIT8
++#define MII_AN_100_HALF               BIT7
++#define MII_AN_10_FULL                BIT6
++#define MII_AN_10_HALF                BIT5
++#define MII_AN_SELECTOR_8023          BIT0
++#define MII_GBCR                      0x09
++#define MII_GBCR_1000_FULL            BIT9
++#define MII_GBSR                      0x0a
++#define MII_GBSR_LP_1000_FULL         BIT11
++
++//
++// Broadcom BCM54xx
++//
++#define BCM54213PE_ID                 0x600d84a0
++#define BCM54213PE_ID_MASK            0xfffffff0
++
++#define BCM_AUXCTL                    0x18
++#define BCM_AUXCTL_SHADOW_MISC        0x7
++#define BCM_AUXCTL_READ_SHIFT         12
++#define BCM_AUXCTL_MISC_WRITE_ENABLE  BIT15
++#define BCM_AUXCTL_MISC_RXC_DELAY     BIT8
++
++#define BCM_SHADOW                    0x1c
++#define BCM_SHADOW_WRITE_ENABLE       BIT15
++#define BCM_SHADOW_CLOCK_CONTROL      (0x3 << 10)
++#define BCM_SHADOW_DATA_MASK          0x3ff
++#define BCM_CLOCK_CONTROL_TXC_DELAY   BIT9
++
++#define BCM_AUXSTAT                   0x19
++#define BCM_AUXSTAT_MODE(Value)       (((Value) >> 8) & 0x7)
++
++STATIC
++EFI_STATUS
++PhyReadId (
++  IN  RP1_ETH_DATA  *Eth,
++  IN  UINT32        PhyAddress,
++  OUT UINT32        *Id
++  )
++{
++  EFI_STATUS  Status;
++  UINT16      Id1;
++  UINT16      Id2;
++
++  Status = GemMdioRead (Eth, PhyAddress, MII_PHYID1, &Id1);
++  if (!EFI_ERROR (Status)) {
++    Status = GemMdioRead (Eth, PhyAddress, MII_PHYID2, &Id2);
++  }
++
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  *Id = ((UINT32)Id1 << 16) | Id2;
++
++  //
++  // The bus reads as ones if nothing responds.
++  //
++  return ((*Id == 0) || (*Id == MAX_UINT32)) ? EFI_NOT_FOUND : EFI_SUCCESS;
++}
++
++/**
++  Make a Broadcom PHY delay both RGMII clocks, since RP1 delays neither.
++**/
++STATIC
++EFI_STATUS
++PhyEnableBroadcomDelays (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  EFI_STATUS  Status;
++  UINT16      Value;
++
++  Status = GemMdioWrite (
++             Eth,
++             Eth->PhyAddress,
++             BCM_AUXCTL,
++             (BCM_AUXCTL_SHADOW_MISC << BCM_AUXCTL_READ_SHIFT) | BCM_AUXCTL_SHADOW_MISC
++             );
++  if (!EFI_ERROR (Status)) {
++    Status = GemMdioRead (Eth, Eth->PhyAddress, BCM_AUXCTL, &Value);
++  }
++
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Value &= (UINT16) ~((BCM_AUXCTL_SHADOW_MISC << BCM_AUXCTL_READ_SHIFT) | BCM_AUXCTL_SHADOW_MISC);
++  Value |= BCM_AUXCTL_MISC_WRITE_ENABLE | BCM_AUXCTL_MISC_RXC_DELAY | BCM_AUXCTL_SHADOW_MISC;
++  Status = GemMdioWrite (Eth, Eth->PhyAddress, BCM_AUXCTL, Value);
++  if (!EFI_ERROR (Status)) {
++    Status = GemMdioWrite (Eth, Eth->PhyAddress, BCM_SHADOW, BCM_SHADOW_CLOCK_CONTROL);
++  }
++
++  if (!EFI_ERROR (Status)) {
++    Status = GemMdioRead (Eth, Eth->PhyAddress, BCM_SHADOW, &Value);
++  }
++
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Value &= BCM_SHADOW_DATA_MASK;
++  Value |= BCM_SHADOW_WRITE_ENABLE | BCM_SHADOW_CLOCK_CONTROL | BCM_CLOCK_CONTROL_TXC_DELAY;
++
++  return GemMdioWrite (Eth, Eth->PhyAddress, BCM_SHADOW, Value);
++}
++
++/**
++  Reset the PHY, find it, configure it and start negotiating a link.
++
++  @retval EFI_SUCCESS  Negotiation has started.
++  @return              There is no PHY, or it does not respond.
++
++**/
++EFI_STATUS
++PhyInitialize (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  EFI_STATUS  Status;
++  UINTN       Elapsed;
++  UINT32      Address;
++
++  Rp1GpioSetOutput (Eth->Rp1Base, Eth->Platform->PhyResetGpio, FALSE);
++  MicroSecondDelay (PHY_RESET_ASSERT_US);
++  Rp1GpioSetOutput (Eth->Rp1Base, Eth->Platform->PhyResetGpio, TRUE);
++
++  Eth->PhyAddress = Eth->Platform->PhyAddress;
++
++  for (Elapsed = 0; Elapsed < PHY_RESET_TIMEOUT_US; Elapsed += PHY_RESET_POLL_US) {
++    MicroSecondDelay (PHY_RESET_POLL_US);
++
++    Status = PhyReadId (Eth, Eth->PhyAddress, &Eth->PhyId);
++    if (!EFI_ERROR (Status)) {
++      break;
++    }
++  }
++
++  for (Address = 0; EFI_ERROR (Status) && (Address < PHY_COUNT); Address++) {
++    Status = PhyReadId (Eth, Address, &Eth->PhyId);
++    if (!EFI_ERROR (Status)) {
++      Eth->PhyAddress = Address;
++    }
++  }
++
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "RP1 Ethernet: No PHY found\n"));
++    return Status;
++  }
++
++  DEBUG ((
++    DEBUG_INFO,
++    "RP1 Ethernet: PHY id 0x%08x at address %u\n",
++    Eth->PhyId,
++    Eth->PhyAddress
++    ));
++
++  if ((Eth->PhyId & BCM54213PE_ID_MASK) == BCM54213PE_ID) {
++    Status = PhyEnableBroadcomDelays (Eth);
++    if (EFI_ERROR (Status)) {
++      return Status;
++    }
++  }
++
++  Status = GemMdioWrite (
++             Eth,
++             Eth->PhyAddress,
++             MII_ANAR,
++             MII_AN_SELECTOR_8023 | MII_AN_10_HALF | MII_AN_10_FULL |
++             MII_AN_100_HALF | MII_AN_100_FULL
++             );
++  if (!EFI_ERROR (Status)) {
++    Status = GemMdioWrite (Eth, Eth->PhyAddress, MII_GBCR, MII_GBCR_1000_FULL);
++  }
++
++  if (!EFI_ERROR (Status)) {
++    //
++    // This also powers the PHY up, if it was down.
++    //
++    Status = GemMdioWrite (
++               Eth,
++               Eth->PhyAddress,
++               MII_BMCR,
++               MII_BMCR_AN_ENABLE | MII_BMCR_AN_RESTART
++               );
++  }
++
++  return Status;
++}
++
++/**
++  Get the state of the link.
++
++  @param[in]  Eth   Driver context.
++  @param[out] Link  State of the link.
++
++  @retval EFI_SUCCESS  The state was returned.
++  @return              The PHY does not respond.
++
++**/
++EFI_STATUS
++PhyReadLink (
++  IN  RP1_ETH_DATA  *Eth,
++  OUT RP1_ETH_LINK  *Link
++  )
++{
++  STATIC CONST RP1_ETH_LINK  BroadcomModes[] = {
++    { FALSE, FALSE, 0    },
++    { TRUE,  FALSE, 10   },
++    { TRUE,  TRUE,  10   },
++    { TRUE,  FALSE, 100  },
++    { FALSE, FALSE, 0    }, // 100BASE-T4
++    { TRUE,  TRUE,  100  },
++    { TRUE,  FALSE, 1000 },
++    { TRUE,  TRUE,  1000 }
++  };
++
++  EFI_STATUS  Status;
++  UINT16      Value;
++  UINT16      Partner;
++
++  Link->Up         = FALSE;
++  Link->FullDuplex = FALSE;
++  Link->Mbps       = 0;
++
++  //
++  // If the link was lost since the last read, the first read reports that,
++  // even if it is up again. So a brief loss is not missed, but it's reported
++  // as such only until the next poll.
++  //
++  Status = GemMdioRead (Eth, Eth->PhyAddress, MII_BMSR, &Value);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  if ((Value == MAX_UINT16) ||
++      ((Value & (MII_BMSR_LINK | MII_BMSR_AN_COMPLETE)) != (MII_BMSR_LINK | MII_BMSR_AN_COMPLETE)))
++  {
++    return EFI_SUCCESS;
++  }
++
++  if ((Eth->PhyId & BCM54213PE_ID_MASK) == BCM54213PE_ID) {
++    //
++    // This PHY can settle for a lower speed than what was negotiated, if the
++    // cable is not good enough. Only this register tells the actual one.
++    //
++    Status = GemMdioRead (Eth, Eth->PhyAddress, BCM_AUXSTAT, &Value);
++    if (EFI_ERROR (Status)) {
++      return Status;
++    }
++
++    if (BroadcomModes[BCM_AUXSTAT_MODE (Value)].Up) {
++      *Link = BroadcomModes[BCM_AUXSTAT_MODE (Value)];
++      return EFI_SUCCESS;
++    }
++  }
++
++  Status = GemMdioRead (Eth, Eth->PhyAddress, MII_GBCR, &Value);
++  if (!EFI_ERROR (Status)) {
++    Status = GemMdioRead (Eth, Eth->PhyAddress, MII_GBSR, &Partner);
++  }
++
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  if (((Value & MII_GBCR_1000_FULL) != 0) && ((Partner & MII_GBSR_LP_1000_FULL) != 0)) {
++    Link->Up         = TRUE;
++    Link->FullDuplex = TRUE;
++    Link->Mbps       = 1000;
++    return EFI_SUCCESS;
++  }
++
++  Status = GemMdioRead (Eth, Eth->PhyAddress, MII_ANAR, &Value);
++  if (!EFI_ERROR (Status)) {
++    Status = GemMdioRead (Eth, Eth->PhyAddress, MII_ANLPAR, &Partner);
++  }
++
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Value &= Partner;
++  if ((Value & (MII_AN_100_FULL | MII_AN_100_HALF)) != 0) {
++    Link->Up         = TRUE;
++    Link->FullDuplex = (Value & MII_AN_100_FULL) != 0;
++    Link->Mbps       = 100;
++  } else if ((Value & (MII_AN_10_FULL | MII_AN_10_HALF)) != 0) {
++    Link->Up         = TRUE;
++    Link->FullDuplex = (Value & MII_AN_10_FULL) != 0;
++    Link->Mbps       = 10;
++  }
++
++  return EFI_SUCCESS;
++}
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Rp1EthDxe.h b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Rp1EthDxe.h
+new file mode 100644
+index 0000000..a2827ea
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Rp1EthDxe.h
+@@ -0,0 +1,210 @@
++/** @file
++ *
++ *  Driver for the Ethernet controller of the Raspberry Pi RP1.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#ifndef __RP1_ETH_DXE_H__
++#define __RP1_ETH_DXE_H__
++
++#include <Uefi.h>
++#include <Library/DebugLib.h>
++#include <Protocol/AdapterInformation.h>
++#include <Protocol/ComponentName.h>
++#include <Protocol/ComponentName2.h>
++#include <Protocol/DevicePath.h>
++#include <Protocol/DriverBinding.h>
++#include <Protocol/PciIo.h>
++#include <Protocol/Rp1Bus.h>
++#include <Protocol/Rp1EthernetPlatform.h>
++#include <Protocol/SimpleNetwork.h>
++
++#include "GemRegs.h"
++
++#define RP1_ETH_VERSION            0x10
++#define RP1_ETH_SIGNATURE          SIGNATURE_32 ('R', 'P', '1', 'e')
++
++#define RP1_ETH_RX_DESC_COUNT      256
++#define RP1_ETH_TX_DESC_COUNT      64
++#define RP1_ETH_BUFFER_SIZE        2048
++#define RP1_ETH_MAX_MCAST_FILTERS  MAX_MCAST_FILTER_CNT
++#define RP1_ETH_MTU                1500
++#define RP1_ETH_ADDRESS_SIZE       6
++#define RP1_ETH_HEADER_SIZE        14
++#define RP1_ETH_VLAN_TAG_SIZE      4
++#define RP1_ETH_MIN_FRAME_SIZE     60
++
++//
++// How often the PHY is polled, and how long a link may take to come up before
++// the media is reported as absent.
++//
++#define RP1_ETH_LINK_POLL_NS       (100 * 1000000ULL)
++#define RP1_ETH_LINK_TIMEOUT_NS    (5000 * 1000000ULL)
++
++//
++// Memory shared with the MAC. The buffers come first, so that everything is
++// naturally aligned.
++//
++typedef struct {
++  UINT8             RxBuffer[RP1_ETH_RX_DESC_COUNT][RP1_ETH_BUFFER_SIZE];
++  UINT8             TxBuffer[RP1_ETH_TX_DESC_COUNT][RP1_ETH_BUFFER_SIZE];
++  GEM_DESCRIPTOR    RxRing[RP1_ETH_RX_DESC_COUNT];
++  GEM_DESCRIPTOR    TxRing[RP1_ETH_TX_DESC_COUNT];
++  GEM_DESCRIPTOR    IdleRx; // For the unused priority queues
++  GEM_DESCRIPTOR    IdleTx;
++} RP1_ETH_DMA_AREA;
++
++typedef struct {
++  BOOLEAN    Up;
++  BOOLEAN    FullDuplex;
++  UINT32     Mbps;
++} RP1_ETH_LINK;
++
++typedef struct {
++  UINT32                              Signature;
++  EFI_HANDLE                          ControllerHandle;
++  EFI_HANDLE                          ChildHandle;
++  EFI_DEVICE_PATH_PROTOCOL            *DevicePath;
++  EFI_PCI_IO_PROTOCOL                 *PciIo;
++  RP1_ETHERNET_PLATFORM_PROTOCOL      *Platform;
++  EFI_EVENT                           ExitBootServicesEvent;
++
++  EFI_SIMPLE_NETWORK_PROTOCOL         Snp;
++  EFI_SIMPLE_NETWORK_MODE             SnpMode;
++  EFI_ADAPTER_INFORMATION_PROTOCOL    Aip;
++
++  EFI_PHYSICAL_ADDRESS                Rp1Base;
++  UINTN                               Mac;
++
++  RP1_ETH_DMA_AREA                    *Dma;
++  EFI_PHYSICAL_ADDRESS                DmaDeviceAddress;
++  VOID                                *DmaMapping;
++  BOOLEAN                             DmaRunning;
++
++  UINT32                              PhyAddress;
++  UINT32                              PhyId;
++  RP1_ETH_LINK                        Link;
++  UINT64                              LinkPollTime;
++  UINT64                              LinkDownTime;
++
++  UINTN                               RxNext;     // Next descriptor to receive from
++  UINTN                               TxNext;     // Next descriptor to transmit from
++  UINTN                               TxDirty;    // Oldest descriptor not completed yet
++  UINTN                               TxPending;  // Descriptors from TxDirty to TxNext
++
++  //
++  // Transmitted buffers that are yet to be returned to the caller.
++  //
++  VOID                                *Recycle[RP1_ETH_TX_DESC_COUNT];
++  UINTN                               RecycleHead;
++  UINTN                               RecycleCount;
++  UINT32                              InterruptStatus;
++} RP1_ETH_DATA;
++
++#define RP1_ETH_FROM_SNP(a)  (CR (a, RP1_ETH_DATA, Snp, RP1_ETH_SIGNATURE))
++#define RP1_ETH_FROM_AIP(a)  (CR (a, RP1_ETH_DATA, Aip, RP1_ETH_SIGNATURE))
++
++extern EFI_DRIVER_BINDING_PROTOCOL             mRp1EthDriverBinding;
++extern EFI_COMPONENT_NAME_PROTOCOL             mRp1EthComponentName;
++extern EFI_COMPONENT_NAME2_PROTOCOL            mRp1EthComponentName2;
++extern CONST EFI_SIMPLE_NETWORK_PROTOCOL       mRp1EthSnpTemplate;
++extern CONST EFI_ADAPTER_INFORMATION_PROTOCOL  mRp1EthAipTemplate;
++
++//
++// Gem.c
++//
++EFI_STATUS
++GemProbe (
++  IN RP1_ETH_DATA  *Eth
++  );
++
++EFI_STATUS
++GemMdioRead (
++  IN  RP1_ETH_DATA  *Eth,
++  IN  UINT32        PhyAddress,
++  IN  UINT32        Register,
++  OUT UINT16        *Value
++  );
++
++EFI_STATUS
++GemMdioWrite (
++  IN RP1_ETH_DATA  *Eth,
++  IN UINT32        PhyAddress,
++  IN UINT32        Register,
++  IN UINT16        Value
++  );
++
++VOID
++GemSetReceiveFilters (
++  IN RP1_ETH_DATA  *Eth
++  );
++
++VOID
++GemStart (
++  IN RP1_ETH_DATA  *Eth
++  );
++
++VOID
++GemStop (
++  IN RP1_ETH_DATA  *Eth
++  );
++
++BOOLEAN
++GemReceivePending (
++  IN RP1_ETH_DATA  *Eth
++  );
++
++EFI_STATUS
++GemReceive (
++  IN     RP1_ETH_DATA  *Eth,
++  IN OUT UINTN         *Size,
++  OUT    VOID          *Buffer
++  );
++
++UINT8 *
++GemTransmitBuffer (
++  IN RP1_ETH_DATA  *Eth
++  );
++
++VOID
++GemTransmit (
++  IN RP1_ETH_DATA  *Eth,
++  IN UINTN         Size
++  );
++
++VOID
++GemPoll (
++  IN RP1_ETH_DATA  *Eth
++  );
++
++//
++// Phy.c
++//
++EFI_STATUS
++PhyInitialize (
++  IN RP1_ETH_DATA  *Eth
++  );
++
++EFI_STATUS
++PhyReadLink (
++  IN  RP1_ETH_DATA  *Eth,
++  OUT RP1_ETH_LINK  *Link
++  );
++
++//
++// SimpleNetwork.c
++//
++VOID
++Rp1EthUpdateLink (
++  IN RP1_ETH_DATA  *Eth,
++  IN BOOLEAN       Force
++  );
++
++UINT64
++Rp1EthGetTimeNs (
++  VOID
++  );
++
++#endif // __RP1_ETH_DXE_H__
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Rp1EthDxe.inf b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Rp1EthDxe.inf
+new file mode 100644
+index 0000000..930fb17
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Rp1EthDxe.inf
+@@ -0,0 +1,58 @@
++#/** @file
++#
++#  Driver for the Ethernet controller of the Raspberry Pi RP1.
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++#
++#**/
++
++[Defines]
++  INF_VERSION                    = 0x0001001A
++  BASE_NAME                      = Rp1EthDxe
++  FILE_GUID                      = fca9eff1-3eac-4463-8131-9bb321eb4210
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = Rp1EthDxeEntryPoint
++
++[Sources]
++  AdapterInfo.c
++  ComponentName.c
++  DriverBinding.c
++  Gem.c
++  GemRegs.h
++  Phy.c
++  Rp1EthDxe.h
++  SimpleNetwork.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec
++
++[LibraryClasses]
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  DevicePathLib
++  IoLib
++  MemoryAllocationLib
++  Rp1ClockLib
++  Rp1GpioLib
++  TimerLib
++  UefiBootServicesTableLib
++  UefiDriverEntryPoint
++  UefiLib
++
++[Protocols]
++  gEfiAdapterInformationProtocolGuid            ## BY_START
++  gEfiDevicePathProtocolGuid                    ## BY_START
++  gEfiPciIoProtocolGuid                         ## TO_START
++  gEfiSimpleNetworkProtocolGuid                 ## BY_START
++  gRp1BusProtocolGuid                           ## TO_START
++  gRp1EthernetPlatformProtocolGuid              ## TO_START
++
++[Guids]
++  gEfiAdapterInfoMediaStateGuid
++  gEfiEventExitBootServicesGuid
++
++[Depex]
++  TRUE
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/SimpleNetwork.c b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/SimpleNetwork.c
+new file mode 100644
+index 0000000..aafad74
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/SimpleNetwork.c
+@@ -0,0 +1,769 @@
++/** @file
++ *
++ *  Simple Network Protocol.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#include <Uefi.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/TimerLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++
++#include "Rp1EthDxe.h"
++
++UINT64
++Rp1EthGetTimeNs (
++  VOID
++  )
++{
++  return GetTimeInNanoSecond (GetPerformanceCounter ());
++}
++
++/**
++  Update the state of the link, and restart the MAC if it has changed.
++
++  @param[in] Eth    Driver context.
++  @param[in] Force  Query the PHY even if that was done recently.
++
++**/
++VOID
++Rp1EthUpdateLink (
++  IN RP1_ETH_DATA  *Eth,
++  IN BOOLEAN       Force
++  )
++{
++  RP1_ETH_LINK  Link;
++  UINT64        Now;
++
++  Now = Rp1EthGetTimeNs ();
++  if (!Force && (Now - Eth->LinkPollTime < RP1_ETH_LINK_POLL_NS)) {
++    return;
++  }
++
++  Eth->LinkPollTime = Now;
++
++  //
++  // The link is reported as down if the PHY doesn't respond.
++  //
++  PhyReadLink (Eth, &Link);
++
++  if ((Link.Up == Eth->Link.Up) &&
++      (Link.Mbps == Eth->Link.Mbps) &&
++      (Link.FullDuplex == Eth->Link.FullDuplex))
++  {
++    return;
++  }
++
++  if (Link.Up) {
++    DEBUG ((
++      DEBUG_INFO,
++      "RP1 Ethernet: Link up, %u Mb/s %a duplex\n",
++      Link.Mbps,
++      Link.FullDuplex ? "full" : "half"
++      ));
++  } else {
++    DEBUG ((DEBUG_INFO, "RP1 Ethernet: Link down\n"));
++    Eth->LinkDownTime = Now;
++  }
++
++  Eth->Link                 = Link;
++  Eth->SnpMode.MediaPresent = Link.Up;
++
++  if (Eth->SnpMode.State == EfiSimpleNetworkInitialized) {
++    GemStart (Eth);
++  }
++}
++
++/**
++  Check that the interface is initialized.
++
++  @retval EFI_SUCCESS       It is.
++  @retval EFI_NOT_STARTED   It is stopped.
++  @retval EFI_DEVICE_ERROR  It is started, but not initialized.
++
++**/
++STATIC
++EFI_STATUS
++Rp1EthCheckInitialized (
++  IN RP1_ETH_DATA  *Eth
++  )
++{
++  switch (Eth->SnpMode.State) {
++    case EfiSimpleNetworkInitialized:
++      return EFI_SUCCESS;
++
++    case EfiSimpleNetworkStopped:
++      return EFI_NOT_STARTED;
++
++    default:
++      return EFI_DEVICE_ERROR;
++  }
++}
++
++/**
++  Changes the state of a network interface from "stopped" to "started".
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthSnpStart (
++  IN EFI_SIMPLE_NETWORK_PROTOCOL  *This
++  )
++{
++  RP1_ETH_DATA  *Eth;
++  EFI_TPL       OldTpl;
++  EFI_STATUS    Status;
++
++  if (This == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Eth    = RP1_ETH_FROM_SNP (This);
++  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
++
++  if (Eth->SnpMode.State == EfiSimpleNetworkStopped) {
++    Eth->SnpMode.State = EfiSimpleNetworkStarted;
++    Status             = EFI_SUCCESS;
++  } else {
++    Status = EFI_ALREADY_STARTED;
++  }
++
++  gBS->RestoreTPL (OldTpl);
++
++  return Status;
++}
++
++/**
++  Changes the state of a network interface from "started" to "stopped".
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthSnpStop (
++  IN EFI_SIMPLE_NETWORK_PROTOCOL  *This
++  )
++{
++  RP1_ETH_DATA  *Eth;
++  EFI_TPL       OldTpl;
++  EFI_STATUS    Status;
++
++  if (This == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Eth    = RP1_ETH_FROM_SNP (This);
++  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
++
++  if (Eth->SnpMode.State == EfiSimpleNetworkStarted) {
++    Eth->SnpMode.State = EfiSimpleNetworkStopped;
++    Status             = EFI_SUCCESS;
++  } else if (Eth->SnpMode.State == EfiSimpleNetworkStopped) {
++    Status = EFI_NOT_STARTED;
++  } else {
++    Status = EFI_DEVICE_ERROR;
++  }
++
++  gBS->RestoreTPL (OldTpl);
++
++  return Status;
++}
++
++/**
++  Initializes the network interface. The sizes of the receive and transmit
++  buffers are fixed, so the requests for additional ones are ignored.
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthSnpInitialize (
++  IN EFI_SIMPLE_NETWORK_PROTOCOL  *This,
++  IN UINTN                        ExtraRxBufferSize  OPTIONAL,
++  IN UINTN                        ExtraTxBufferSize  OPTIONAL
++  )
++{
++  RP1_ETH_DATA  *Eth;
++  EFI_TPL       OldTpl;
++  EFI_STATUS    Status;
++
++  if (This == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Eth    = RP1_ETH_FROM_SNP (This);
++  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
++
++  if (Eth->SnpMode.State == EfiSimpleNetworkStarted) {
++    Eth->SnpMode.ReceiveFilterSetting = EFI_SIMPLE_NETWORK_RECEIVE_UNICAST |
++                                        EFI_SIMPLE_NETWORK_RECEIVE_BROADCAST;
++    Eth->SnpMode.MCastFilterCount = 0;
++    Eth->RecycleHead              = 0;
++    Eth->RecycleCount             = 0;
++    Eth->InterruptStatus          = 0;
++
++    Rp1EthUpdateLink (Eth, TRUE);
++    GemStart (Eth);
++
++    Eth->SnpMode.State = EfiSimpleNetworkInitialized;
++    Status             = EFI_SUCCESS;
++  } else if (Eth->SnpMode.State == EfiSimpleNetworkStopped) {
++    Status = EFI_NOT_STARTED;
++  } else {
++    Status = EFI_DEVICE_ERROR;
++  }
++
++  gBS->RestoreTPL (OldTpl);
++
++  return Status;
++}
++
++/**
++  Resets the network interface, keeping its configuration.
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthSnpReset (
++  IN EFI_SIMPLE_NETWORK_PROTOCOL  *This,
++  IN BOOLEAN                      ExtendedVerification
++  )
++{
++  RP1_ETH_DATA  *Eth;
++  EFI_TPL       OldTpl;
++  EFI_STATUS    Status;
++
++  if (This == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Eth    = RP1_ETH_FROM_SNP (This);
++  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
++
++  Status = Rp1EthCheckInitialized (Eth);
++  if (!EFI_ERROR (Status)) {
++    GemStart (Eth);
++  }
++
++  gBS->RestoreTPL (OldTpl);
++
++  return Status;
++}
++
++/**
++  Shuts the network interface down, leaving it "started".
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthSnpShutdown (
++  IN EFI_SIMPLE_NETWORK_PROTOCOL  *This
++  )
++{
++  RP1_ETH_DATA  *Eth;
++  EFI_TPL       OldTpl;
++  EFI_STATUS    Status;
++
++  if (This == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Eth    = RP1_ETH_FROM_SNP (This);
++  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
++
++  Status = Rp1EthCheckInitialized (Eth);
++  if (!EFI_ERROR (Status)) {
++    GemStop (Eth);
++
++    Eth->SnpMode.State                = EfiSimpleNetworkStarted;
++    Eth->SnpMode.ReceiveFilterSetting = 0;
++    Eth->SnpMode.MCastFilterCount     = 0;
++    Eth->RecycleCount                 = 0;
++  }
++
++  gBS->RestoreTPL (OldTpl);
++
++  return Status;
++}
++
++/**
++  Manages the receive filters.
++
++  @param[in] This              Protocol instance.
++  @param[in] Enable            Filters to enable.
++  @param[in] Disable           Filters to disable. This takes precedence.
++  @param[in] ResetMCastFilter  Clear the multicast address list.
++  @param[in] MCastFilterCnt    Number of addresses in MCastFilter.
++  @param[in] MCastFilter       New multicast address list.
++
++  @retval EFI_SUCCESS            The filters were updated.
++  @retval EFI_NOT_STARTED        The interface is stopped.
++  @retval EFI_DEVICE_ERROR       The interface is not initialized.
++  @retval EFI_INVALID_PARAMETER  A parameter is not valid.
++
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthSnpReceiveFilters (
++  IN EFI_SIMPLE_NETWORK_PROTOCOL  *This,
++  IN UINT32                       Enable,
++  IN UINT32                       Disable,
++  IN BOOLEAN                      ResetMCastFilter,
++  IN UINTN                        MCastFilterCnt  OPTIONAL,
++  IN EFI_MAC_ADDRESS              *MCastFilter    OPTIONAL
++  )
++{
++  RP1_ETH_DATA             *Eth;
++  EFI_SIMPLE_NETWORK_MODE  *Mode;
++  EFI_TPL                  OldTpl;
++  EFI_STATUS               Status;
++  UINTN                    Index;
++
++  if (This == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Eth    = RP1_ETH_FROM_SNP (This);
++  Mode   = &Eth->SnpMode;
++  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
++
++  Status = Rp1EthCheckInitialized (Eth);
++  if (EFI_ERROR (Status)) {
++    goto Exit;
++  }
++
++  if (((Enable | Disable) & ~Mode->ReceiveFilterMask) != 0) {
++    Status = EFI_INVALID_PARAMETER;
++    goto Exit;
++  }
++
++  if (!ResetMCastFilter && (MCastFilterCnt != 0)) {
++    if ((MCastFilterCnt > Mode->MaxMCastFilterCount) || (MCastFilter == NULL)) {
++      Status = EFI_INVALID_PARAMETER;
++      goto Exit;
++    }
++
++    for (Index = 0; Index < MCastFilterCnt; Index++) {
++      if ((MCastFilter[Index].Addr[0] & 1) == 0) {
++        Status = EFI_INVALID_PARAMETER;
++        goto Exit;
++      }
++    }
++  }
++
++  if (ResetMCastFilter) {
++    Mode->MCastFilterCount = 0;
++  } else if (MCastFilterCnt != 0) {
++    CopyMem (Mode->MCastFilter, MCastFilter, MCastFilterCnt * sizeof (*MCastFilter));
++    Mode->MCastFilterCount = (UINT32)MCastFilterCnt;
++  }
++
++  Mode->ReceiveFilterSetting = (Mode->ReceiveFilterSetting | Enable) & ~Disable;
++
++  GemSetReceiveFilters (Eth);
++
++Exit:
++  gBS->RestoreTPL (OldTpl);
++
++  return Status;
++}
++
++/**
++  Changes or restores the station address.
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthSnpStationAddress (
++  IN EFI_SIMPLE_NETWORK_PROTOCOL  *This,
++  IN BOOLEAN                      Reset,
++  IN EFI_MAC_ADDRESS              *New  OPTIONAL
++  )
++{
++  RP1_ETH_DATA  *Eth;
++  EFI_TPL       OldTpl;
++  EFI_STATUS    Status;
++
++  if ((This == NULL) || (!Reset && ((New == NULL) || ((New->Addr[0] & 1) != 0)))) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Eth    = RP1_ETH_FROM_SNP (This);
++  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
++
++  Status = Rp1EthCheckInitialized (Eth);
++  if (!EFI_ERROR (Status)) {
++    CopyMem (
++      &Eth->SnpMode.CurrentAddress,
++      Reset ? &Eth->SnpMode.PermanentAddress : New,
++      Eth->SnpMode.HwAddressSize
++      );
++    GemSetReceiveFilters (Eth);
++  }
++
++  gBS->RestoreTPL (OldTpl);
++
++  return Status;
++}
++
++/**
++  Gets the statistics of the interface. These are not collected.
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthSnpStatistics (
++  IN     EFI_SIMPLE_NETWORK_PROTOCOL  *This,
++  IN     BOOLEAN                      Reset,
++  IN OUT UINTN                        *StatisticsSize   OPTIONAL,
++  OUT    EFI_NETWORK_STATISTICS       *StatisticsTable  OPTIONAL
++  )
++{
++  return EFI_UNSUPPORTED;
++}
++
++/**
++  Converts a multicast IP address to a multicast MAC address.
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthSnpMCastIpToMac (
++  IN  EFI_SIMPLE_NETWORK_PROTOCOL  *This,
++  IN  BOOLEAN                      IPv6,
++  IN  EFI_IP_ADDRESS               *Ip,
++  OUT EFI_MAC_ADDRESS              *Mac
++  )
++{
++  RP1_ETH_DATA  *Eth;
++  EFI_STATUS    Status;
++
++  if ((This == NULL) || (Ip == NULL) || (Mac == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Eth    = RP1_ETH_FROM_SNP (This);
++  Status = Rp1EthCheckInitialized (Eth);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  if (IPv6) {
++    if (Ip->v6.Addr[0] != 0xff) {
++      return EFI_INVALID_PARAMETER;
++    }
++
++    ZeroMem (Mac, sizeof (*Mac));
++    Mac->Addr[0] = 0x33;
++    Mac->Addr[1] = 0x33;
++    CopyMem (&Mac->Addr[2], &Ip->v6.Addr[12], 4);
++  } else {
++    if ((Ip->v4.Addr[0] & 0xf0) != 0xe0) {
++      return EFI_INVALID_PARAMETER;
++    }
++
++    ZeroMem (Mac, sizeof (*Mac));
++    Mac->Addr[0] = 0x01;
++    Mac->Addr[1] = 0x00;
++    Mac->Addr[2] = 0x5e;
++    Mac->Addr[3] = Ip->v4.Addr[1] & 0x7f;
++    Mac->Addr[4] = Ip->v4.Addr[2];
++    Mac->Addr[5] = Ip->v4.Addr[3];
++  }
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Accesses the NVRAM of the interface. There is none.
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthSnpNvData (
++  IN     EFI_SIMPLE_NETWORK_PROTOCOL  *This,
++  IN     BOOLEAN                      ReadWrite,
++  IN     UINTN                        Offset,
++  IN     UINTN                        BufferSize,
++  IN OUT VOID                         *Buffer
++  )
++{
++  return EFI_UNSUPPORTED;
++}
++
++/**
++  Gets the interrupt status, and the next transmitted buffer.
++
++  Frames are copied by Transmit (), so buffers are returned here as soon as
++  they have been queued.
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthSnpGetStatus (
++  IN  EFI_SIMPLE_NETWORK_PROTOCOL  *This,
++  OUT UINT32                       *InterruptStatus  OPTIONAL,
++  OUT VOID                         **TxBuf           OPTIONAL
++  )
++{
++  RP1_ETH_DATA  *Eth;
++  EFI_TPL       OldTpl;
++  EFI_STATUS    Status;
++
++  if ((This == NULL) || ((InterruptStatus == NULL) && (TxBuf == NULL))) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Eth    = RP1_ETH_FROM_SNP (This);
++  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
++
++  Status = Rp1EthCheckInitialized (Eth);
++  if (EFI_ERROR (Status)) {
++    goto Exit;
++  }
++
++  Rp1EthUpdateLink (Eth, FALSE);
++  GemPoll (Eth);
++
++  if (InterruptStatus != NULL) {
++    *InterruptStatus     = Eth->InterruptStatus;
++    Eth->InterruptStatus = 0;
++    if (GemReceivePending (Eth)) {
++      *InterruptStatus |= EFI_SIMPLE_NETWORK_RECEIVE_INTERRUPT;
++    }
++  }
++
++  if (TxBuf != NULL) {
++    *TxBuf = NULL;
++    if (Eth->RecycleCount != 0) {
++      *TxBuf           = Eth->Recycle[Eth->RecycleHead];
++      Eth->RecycleHead = (Eth->RecycleHead + 1) % ARRAY_SIZE (Eth->Recycle);
++      Eth->RecycleCount--;
++    }
++  }
++
++Exit:
++  gBS->RestoreTPL (OldTpl);
++
++  return Status;
++}
++
++/**
++  Queues a frame for transmission.
++
++  @param[in] This        Protocol instance.
++  @param[in] HeaderSize  Size of the media header to fill in at the start of
++                         Buffer, or 0 if it is there already.
++  @param[in] BufferSize  Size of the frame, including the media header.
++  @param[in] Buffer      The frame.
++  @param[in] SrcAddr     Source address, or NULL for the station address.
++  @param[in] DestAddr    Destination address. Only used if HeaderSize isn't 0.
++  @param[in] Protocol    Protocol type. Only used if HeaderSize isn't 0.
++
++  @retval EFI_SUCCESS            The frame was queued.
++  @retval EFI_NOT_STARTED        The interface is stopped.
++  @retval EFI_NOT_READY          The queue is full.
++  @retval EFI_BUFFER_TOO_SMALL   BufferSize is too small.
++  @retval EFI_INVALID_PARAMETER  A parameter is not valid.
++  @retval EFI_DEVICE_ERROR       The interface is not initialized.
++
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthSnpTransmit (
++  IN EFI_SIMPLE_NETWORK_PROTOCOL  *This,
++  IN UINTN                        HeaderSize,
++  IN UINTN                        BufferSize,
++  IN VOID                         *Buffer,
++  IN EFI_MAC_ADDRESS              *SrcAddr   OPTIONAL,
++  IN EFI_MAC_ADDRESS              *DestAddr  OPTIONAL,
++  IN UINT16                       *Protocol  OPTIONAL
++  )
++{
++  RP1_ETH_DATA  *Eth;
++  EFI_TPL       OldTpl;
++  EFI_STATUS    Status;
++  UINT8         *Frame;
++
++  if ((This == NULL) || (Buffer == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Eth    = RP1_ETH_FROM_SNP (This);
++  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
++
++  Status = Rp1EthCheckInitialized (Eth);
++  if (EFI_ERROR (Status)) {
++    goto Exit;
++  }
++
++  if ((HeaderSize != 0) &&
++      ((HeaderSize != RP1_ETH_HEADER_SIZE) || (DestAddr == NULL) || (Protocol == NULL)))
++  {
++    Status = EFI_INVALID_PARAMETER;
++    goto Exit;
++  }
++
++  if (BufferSize < RP1_ETH_HEADER_SIZE) {
++    Status = EFI_BUFFER_TOO_SMALL;
++    goto Exit;
++  }
++
++  if (BufferSize > RP1_ETH_HEADER_SIZE + RP1_ETH_VLAN_TAG_SIZE + RP1_ETH_MTU) {
++    Status = EFI_INVALID_PARAMETER;
++    goto Exit;
++  }
++
++  Rp1EthUpdateLink (Eth, FALSE);
++  GemPoll (Eth);
++
++  Frame = GemTransmitBuffer (Eth);
++  if ((Frame == NULL) || (Eth->RecycleCount == ARRAY_SIZE (Eth->Recycle))) {
++    Status = EFI_NOT_READY;
++    goto Exit;
++  }
++
++  if (HeaderSize != 0) {
++    CopyMem (Buffer, DestAddr, RP1_ETH_ADDRESS_SIZE);
++    CopyMem (
++      (UINT8 *)Buffer + RP1_ETH_ADDRESS_SIZE,
++      (SrcAddr != NULL) ? SrcAddr : &Eth->SnpMode.CurrentAddress,
++      RP1_ETH_ADDRESS_SIZE
++      );
++    ((UINT8 *)Buffer)[12] = (UINT8)(*Protocol >> 8);
++    ((UINT8 *)Buffer)[13] = (UINT8)*Protocol;
++  }
++
++  //
++  // A frame that is sent without a link is lost, like on any other network.
++  //
++  if (Eth->DmaRunning) {
++    CopyMem (Frame, Buffer, BufferSize);
++    if (BufferSize < RP1_ETH_MIN_FRAME_SIZE) {
++      ZeroMem (Frame + BufferSize, RP1_ETH_MIN_FRAME_SIZE - BufferSize);
++      BufferSize = RP1_ETH_MIN_FRAME_SIZE;
++    }
++
++    GemTransmit (Eth, BufferSize);
++  }
++
++  Eth->Recycle[(Eth->RecycleHead + Eth->RecycleCount) % ARRAY_SIZE (Eth->Recycle)] = Buffer;
++  Eth->RecycleCount++;
++  Eth->InterruptStatus |= EFI_SIMPLE_NETWORK_TRANSMIT_INTERRUPT;
++
++Exit:
++  gBS->RestoreTPL (OldTpl);
++
++  return Status;
++}
++
++/**
++  Gets a received frame.
++
++  @param[in]     This        Protocol instance.
++  @param[out]    HeaderSize  Size of the media header.
++  @param[in,out] BufferSize  On input, the size of Buffer. On output, the size
++                             of the frame, including the media header.
++  @param[out]    Buffer      The frame.
++  @param[out]    SrcAddr     Source address.
++  @param[out]    DestAddr    Destination address.
++  @param[out]    Protocol    Protocol type.
++
++  @retval EFI_SUCCESS            A frame was received.
++  @retval EFI_NOT_STARTED        The interface is stopped.
++  @retval EFI_NOT_READY          There is no frame.
++  @retval EFI_BUFFER_TOO_SMALL   Buffer is too small. The frame was dropped.
++  @retval EFI_INVALID_PARAMETER  A parameter is not valid.
++  @retval EFI_DEVICE_ERROR       The interface is not initialized.
++
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1EthSnpReceive (
++  IN     EFI_SIMPLE_NETWORK_PROTOCOL  *This,
++  OUT    UINTN                        *HeaderSize  OPTIONAL,
++  IN OUT UINTN                        *BufferSize,
++  OUT    VOID                         *Buffer,
++  OUT    EFI_MAC_ADDRESS              *SrcAddr     OPTIONAL,
++  OUT    EFI_MAC_ADDRESS              *DestAddr    OPTIONAL,
++  OUT    UINT16                       *Protocol    OPTIONAL
++  )
++{
++  RP1_ETH_DATA  *Eth;
++  EFI_TPL       OldTpl;
++  EFI_STATUS    Status;
++  UINT8         *Frame;
++
++  if ((This == NULL) || (BufferSize == NULL) || (Buffer == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Eth    = RP1_ETH_FROM_SNP (This);
++  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
++
++  Status = Rp1EthCheckInitialized (Eth);
++  if (EFI_ERROR (Status)) {
++    goto Exit;
++  }
++
++  Status = GemReceive (Eth, BufferSize, Buffer);
++  if (Status == EFI_NOT_READY) {
++    //
++    // Some callers never use GetStatus () while they are waiting for a frame.
++    //
++    Rp1EthUpdateLink (Eth, FALSE);
++    GemPoll (Eth);
++  }
++
++  if (EFI_ERROR (Status)) {
++    goto Exit;
++  }
++
++  Frame = Buffer;
++
++  if (HeaderSize != NULL) {
++    *HeaderSize = RP1_ETH_HEADER_SIZE;
++  }
++
++  if (DestAddr != NULL) {
++    ZeroMem (DestAddr, sizeof (*DestAddr));
++    CopyMem (DestAddr, Frame, RP1_ETH_ADDRESS_SIZE);
++  }
++
++  if (SrcAddr != NULL) {
++    ZeroMem (SrcAddr, sizeof (*SrcAddr));
++    CopyMem (SrcAddr, Frame + RP1_ETH_ADDRESS_SIZE, RP1_ETH_ADDRESS_SIZE);
++  }
++
++  if (Protocol != NULL) {
++    *Protocol = (UINT16)((Frame[12] << 8) | Frame[13]);
++  }
++
++Exit:
++  gBS->RestoreTPL (OldTpl);
++
++  return Status;
++}
++
++CONST EFI_SIMPLE_NETWORK_PROTOCOL  mRp1EthSnpTemplate = {
++  EFI_SIMPLE_NETWORK_PROTOCOL_REVISION,
++  Rp1EthSnpStart,
++  Rp1EthSnpStop,
++  Rp1EthSnpInitialize,
++  Rp1EthSnpReset,
++  Rp1EthSnpShutdown,
++  Rp1EthSnpReceiveFilters,
++  Rp1EthSnpStationAddress,
++  Rp1EthSnpStatistics,
++  Rp1EthSnpMCastIpToMac,
++  Rp1EthSnpNvData,
++  Rp1EthSnpGetStatus,
++  Rp1EthSnpTransmit,
++  Rp1EthSnpReceive,
++  NULL, // WaitForPacket
++  NULL  // Mode
++};
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Include/Protocol/Rp1EthernetPlatform.h b/Silicon/RaspberryPi/RpiSiliconPkg/Include/Protocol/Rp1EthernetPlatform.h
+new file mode 100644
+index 0000000..dc95eb8
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Include/Protocol/Rp1EthernetPlatform.h
+@@ -0,0 +1,23 @@
++/** @file
++ *
++ *  Describes how the RP1 Ethernet controller is wired on a board. Produced
++ *  by the platform, consumed by Rp1EthDxe.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#ifndef __RP1_ETHERNET_PLATFORM_H__
++#define __RP1_ETHERNET_PLATFORM_H__
++
++#include <Uefi/UefiBaseType.h>
++
++typedef struct {
++  EFI_MAC_ADDRESS    MacAddress;
++  UINT8              PhyAddress;    // MDIO address
++  UINT8              PhyResetGpio;  // RP1 GPIO, active low
++} RP1_ETHERNET_PLATFORM_PROTOCOL;
++
++extern EFI_GUID  gRp1EthernetPlatformProtocolGuid;
++
++#endif // __RP1_ETHERNET_PLATFORM_H__
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec b/Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec
+index e351e53..91adcb4 100644
+--- a/Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec
+@@ -30,3 +30,4 @@
+ 
+ [Protocols]
+   gRp1BusProtocolGuid = { 0xf1417a30, 0x5418, 0x4cd5, { 0x8e, 0x65, 0xf9, 0x02, 0x51, 0x21, 0xb5, 0x7f } }
++  gRp1EthernetPlatformProtocolGuid = { 0x0a22fbc5, 0xf837, 0x41bc, { 0x95, 0xa9, 0x13, 0x76, 0x55, 0x49, 0xbd, 0x03 } }
+-- 
+2.43.0
+

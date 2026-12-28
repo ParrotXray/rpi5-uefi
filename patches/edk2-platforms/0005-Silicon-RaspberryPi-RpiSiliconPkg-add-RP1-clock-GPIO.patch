@@ -1,0 +1,1132 @@
+From 8bed8ae36b6af797390589e1aeefe666e6ac87ca Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 01:08:35 +0000
+Subject: [PATCH 05/10] Silicon/RaspberryPi/RpiSiliconPkg: add RP1 clock, GPIO
+ and PWM libraries
+
+Rp1ClockLib starts the clocks of the Ethernet and PWM controllers,
+Rp1GpioLib controls all 54 RP1 pins, and Rp1PwmLib drives the PWM
+outputs in mark-space mode.
+
+The clock library derives the 125 MHz Ethernet clock from the system
+PLL, whose rate it reads back instead of assuming. It does not start the
+PLL: that also clocks RP1's interconnect, and RP1's own firmware has
+started it by then.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01637Dg6UwDvVRehiofm12hX
+---
+ Platform/RaspberryPi/RPi5/RPi5.dsc            |   5 +
+ .../Include/Library/Rp1ClockLib.h             |  54 ++++
+ .../Include/Library/Rp1GpioLib.h              | 141 ++++++++++
+ .../RpiSiliconPkg/Include/Library/Rp1PwmLib.h |  64 +++++
+ .../RaspberryPi/RpiSiliconPkg/Include/Rp1.h   | 104 +++++++
+ .../Library/Rp1ClockLib/Rp1ClockLib.c         | 157 +++++++++++
+ .../Library/Rp1ClockLib/Rp1ClockLib.inf       |  26 ++
+ .../Library/Rp1GpioLib/Rp1GpioLib.c           | 257 ++++++++++++++++++
+ .../Library/Rp1GpioLib/Rp1GpioLib.inf         |  24 ++
+ .../Library/Rp1PwmLib/Rp1PwmLib.c             | 136 +++++++++
+ .../Library/Rp1PwmLib/Rp1PwmLib.inf           |  25 ++
+ .../RpiSiliconPkg/RpiSiliconPkg.dec           |  10 +
+ 12 files changed, 1003 insertions(+)
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Include/Library/Rp1ClockLib.h
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Include/Library/Rp1GpioLib.h
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Include/Library/Rp1PwmLib.h
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1ClockLib/Rp1ClockLib.c
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1ClockLib/Rp1ClockLib.inf
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1GpioLib/Rp1GpioLib.c
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1GpioLib/Rp1GpioLib.inf
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1PwmLib/Rp1PwmLib.c
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1PwmLib/Rp1PwmLib.inf
+
+diff --git a/Platform/RaspberryPi/RPi5/RPi5.dsc b/Platform/RaspberryPi/RPi5/RPi5.dsc
+index ff9f501..04ed661 100644
+--- a/Platform/RaspberryPi/RPi5/RPi5.dsc
++++ b/Platform/RaspberryPi/RPi5/RPi5.dsc
+@@ -148,6 +148,11 @@
+   PL011UartLib|ArmPlatformPkg/Library/PL011UartLib/PL011UartLib.inf
+   SerialPortLib|ArmPlatformPkg/Library/PL011SerialPortLib/PL011SerialPortLib.inf
+ 
++  # RP1 I/O bridge
++  Rp1ClockLib|Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1ClockLib/Rp1ClockLib.inf
++  Rp1GpioLib|Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1GpioLib/Rp1GpioLib.inf
++  Rp1PwmLib|Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1PwmLib/Rp1PwmLib.inf
++
+   # Cryptographic libraries
+   RngLib|MdePkg/Library/DxeRngLib/DxeRngLib.inf
+   IntrinsicLib|CryptoPkg/Library/IntrinsicLib/IntrinsicLib.inf
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Include/Library/Rp1ClockLib.h b/Silicon/RaspberryPi/RpiSiliconPkg/Include/Library/Rp1ClockLib.h
+new file mode 100644
+index 0000000..b63acc1
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Include/Library/Rp1ClockLib.h
+@@ -0,0 +1,54 @@
++/** @file
++ *
++ *  RP1 peripheral clocks.
++ *
++ *  All functions take the CPU address of the RP1 peripheral window, as
++ *  returned by RP1_BUS_PROTOCOL.GetPeripheralBase ().
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#ifndef __RP1_CLOCK_LIB_H__
++#define __RP1_CLOCK_LIB_H__
++
++#include <Uefi.h>
++
++#define RP1_ETH_CLOCK_HZ  125000000
++#define RP1_PWM_CLOCK_HZ  50000000
++
++/**
++  Run the Ethernet transmit clock at RP1_ETH_CLOCK_HZ, and the time stamp
++  unit clock from the crystal.
++
++  @param[in] Rp1Base  CPU address of the RP1 peripheral window.
++
++  @retval EFI_SUCCESS      The clocks are running.
++  @retval EFI_NOT_READY    The system PLL is not locked.
++  @retval EFI_UNSUPPORTED  The rate cannot be derived from the system PLL.
++
++**/
++EFI_STATUS
++EFIAPI
++Rp1ClockEnableEthernet (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base
++  );
++
++/**
++  Run the clock of a PWM controller at RP1_PWM_CLOCK_HZ.
++
++  @param[in] Rp1Base     CPU address of the RP1 peripheral window.
++  @param[in] Controller  PWM controller (0 or 1).
++
++  @retval EFI_SUCCESS            The clock is running.
++  @retval EFI_INVALID_PARAMETER  There is no such controller.
++
++**/
++EFI_STATUS
++EFIAPI
++Rp1ClockEnablePwm (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Controller
++  );
++
++#endif // __RP1_CLOCK_LIB_H__
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Include/Library/Rp1GpioLib.h b/Silicon/RaspberryPi/RpiSiliconPkg/Include/Library/Rp1GpioLib.h
+new file mode 100644
+index 0000000..30c220d
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Include/Library/Rp1GpioLib.h
+@@ -0,0 +1,141 @@
++/** @file
++ *
++ *  RP1 GPIO.
++ *
++ *  All functions take the CPU address of the RP1 peripheral window, as
++ *  returned by RP1_BUS_PROTOCOL.GetPeripheralBase (), and a pin number
++ *  below RP1_GPIO_COUNT.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#ifndef __RP1_GPIO_LIB_H__
++#define __RP1_GPIO_LIB_H__
++
++#include <Uefi.h>
++
++//
++// Pin functions. The meaning of the alternate functions depends on the
++// pin: see the "GPIO function selection" table in the RP1 datasheet.
++//
++#define RP1_GPIO_FUNCTION_ALT0  0
++#define RP1_GPIO_FUNCTION_ALT1  1
++#define RP1_GPIO_FUNCTION_ALT2  2
++#define RP1_GPIO_FUNCTION_ALT3  3
++#define RP1_GPIO_FUNCTION_ALT4  4
++#define RP1_GPIO_FUNCTION_GPIO  5
++#define RP1_GPIO_FUNCTION_ALT6  6
++#define RP1_GPIO_FUNCTION_ALT7  7
++#define RP1_GPIO_FUNCTION_ALT8  8
++#define RP1_GPIO_FUNCTION_NONE  0x1f
++
++typedef enum {
++  Rp1GpioPullNone = 0,
++  Rp1GpioPullDown = 1,
++  Rp1GpioPullUp   = 2
++} RP1_GPIO_PULL;
++
++typedef enum {
++  Rp1GpioDrive2mA  = 0,
++  Rp1GpioDrive4mA  = 1,
++  Rp1GpioDrive8mA  = 2,
++  Rp1GpioDrive12mA = 3
++} RP1_GPIO_DRIVE;
++
++/**
++  Select the function of a pin, and enable its pad.
++**/
++VOID
++EFIAPI
++Rp1GpioSetFunction (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin,
++  IN UINT32                Function
++  );
++
++/**
++  Get the function of a pin.
++**/
++UINT32
++EFIAPI
++Rp1GpioGetFunction (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin
++  );
++
++/**
++  Select the pull resistor of a pin.
++**/
++VOID
++EFIAPI
++Rp1GpioSetPull (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin,
++  IN RP1_GPIO_PULL         Pull
++  );
++
++/**
++  Select the drive strength of a pin.
++**/
++VOID
++EFIAPI
++Rp1GpioSetDrive (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin,
++  IN RP1_GPIO_DRIVE        Drive
++  );
++
++/**
++  Make a pin a GPIO input.
++**/
++VOID
++EFIAPI
++Rp1GpioSetInput (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin
++  );
++
++/**
++  Make a pin a GPIO output that drives the given level. The pin does not
++  glitch to the opposite level.
++**/
++VOID
++EFIAPI
++Rp1GpioSetOutput (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin,
++  IN BOOLEAN               High
++  );
++
++/**
++  Check whether the GPIO function drives a pin.
++**/
++BOOLEAN
++EFIAPI
++Rp1GpioIsOutput (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin
++  );
++
++/**
++  Get the level that the GPIO function drives, or would drive, on a pin.
++**/
++BOOLEAN
++EFIAPI
++Rp1GpioGetOutputLevel (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin
++  );
++
++/**
++  Read the level of a pin.
++**/
++BOOLEAN
++EFIAPI
++Rp1GpioRead (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin
++  );
++
++#endif // __RP1_GPIO_LIB_H__
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Include/Library/Rp1PwmLib.h b/Silicon/RaspberryPi/RpiSiliconPkg/Include/Library/Rp1PwmLib.h
+new file mode 100644
+index 0000000..83407e0
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Include/Library/Rp1PwmLib.h
+@@ -0,0 +1,64 @@
++/** @file
++ *
++ *  RP1 PWM.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#ifndef __RP1_PWM_LIB_H__
++#define __RP1_PWM_LIB_H__
++
++#include <Uefi.h>
++
++/**
++  Start a mark-space PWM output, or change one that is running.
++
++  The caller must route the output to a pin with Rp1GpioSetFunction ().
++
++  @param[in] Rp1Base     CPU address of the RP1 peripheral window, as
++                         returned by RP1_BUS_PROTOCOL.GetPeripheralBase ().
++  @param[in] Controller  PWM controller (0 or 1).
++  @param[in] Channel     Channel of the controller (0 to 3).
++  @param[in] PeriodNs    Period, in nanoseconds.
++  @param[in] DutyNs      Active time in each period, in nanoseconds. The
++                         output is always active if this equals PeriodNs.
++  @param[in] ActiveLow   The active level is low, instead of high.
++
++  @retval EFI_SUCCESS            The output is running.
++  @retval EFI_INVALID_PARAMETER  There is no such output, the period is too
++                                 short or too long, or the duty is longer
++                                 than the period.
++
++**/
++EFI_STATUS
++EFIAPI
++Rp1PwmStart (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Controller,
++  IN UINTN                 Channel,
++  IN UINT64                PeriodNs,
++  IN UINT64                DutyNs,
++  IN BOOLEAN               ActiveLow
++  );
++
++/**
++  Stop a PWM output.
++
++  @param[in] Rp1Base     CPU address of the RP1 peripheral window.
++  @param[in] Controller  PWM controller (0 or 1).
++  @param[in] Channel     Channel of the controller (0 to 3).
++
++  @retval EFI_SUCCESS            The output is stopped.
++  @retval EFI_INVALID_PARAMETER  There is no such output.
++
++**/
++EFI_STATUS
++EFIAPI
++Rp1PwmStop (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Controller,
++  IN UINTN                 Channel
++  );
++
++#endif // __RP1_PWM_LIB_H__
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Include/Rp1.h b/Silicon/RaspberryPi/RpiSiliconPkg/Include/Rp1.h
+index d136c51..b5ca8da 100644
+--- a/Silicon/RaspberryPi/RpiSiliconPkg/Include/Rp1.h
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Include/Rp1.h
+@@ -193,4 +193,108 @@
+ #define RP1_PCIE_MSIX_CFG_TEST                      BIT1
+ #define RP1_PCIE_MSIX_CFG_ENABLE                    BIT0
+ 
++//
++// Atomic register aliases. Available on the APB blocks marked with
++// "Atomic Access" in the RP1 datasheet (IO_BANK, PADS, RIO, PWM, CLOCKS...).
++//
++#define RP1_ATOMIC_XOR                              0x1000
++#define RP1_ATOMIC_SET                              0x2000
++#define RP1_ATOMIC_CLR                              0x3000
++
++//
++// Clock generator registers
++//
++#define RP1_XOSC_FREQUENCY_HZ                       50000000
++
++#define RP1_PLL_CS                                  0x00
++#define RP1_PLL_CS_LOCK                             BIT31
++#define RP1_PLL_FBDIV_INT                           0x08
++#define RP1_PLL_FBDIV_FRAC                          0x0c
++#define RP1_PLL_FBDIV_FRAC_BITS                     24
++#define RP1_PLL_SEC                                 0x14
++#define RP1_PLL_SEC_RST                             BIT16
++#define RP1_PLL_SEC_DIV_SHIFT                       8
++#define RP1_PLL_SEC_DIV_MASK                        (0x1f << RP1_PLL_SEC_DIV_SHIFT)
++#define RP1_PLL_SEC_DIV_MIN                         8
++#define RP1_PLL_SEC_DIV_MAX                         18
++
++// Offsets from RP1_CLOCKS_MAIN_BASE
++#define RP1_CLK_ETH                                 0x064
++#define RP1_CLK_PWM0                                0x074
++#define RP1_CLK_PWM1                                0x084
++#define RP1_CLK_ETH_TSU                             0x134
++
++// Offsets from each clock generator
++#define RP1_CLK_CTRL                                0x0
++#define RP1_CLK_CTRL_ENABLE                         BIT11
++#define RP1_CLK_CTRL_AUXSRC_SHIFT                   5
++#define RP1_CLK_CTRL_AUXSRC_MASK                    (0x1f << RP1_CLK_CTRL_AUXSRC_SHIFT)
++#define RP1_CLK_DIV_INT                             0x4
++#define RP1_CLK_DIV_FRAC                            0x8 // PWM clocks only
++
++#define RP1_CLK_ETH_AUXSRC_PLL_SYS_SEC              0
++#define RP1_CLK_ETH_TSU_AUXSRC_XOSC                 0
++#define RP1_CLK_PWM_AUXSRC_XOSC                     2
++
++//
++// GPIO registers
++//
++// There are 54 pins in 3 banks: 0-27 (40-pin header), 28-33 and 34-53
++// (both used on-board). Each bank has its own IO_BANK, SYS_RIO and
++// PADS_BANK block, located RP1_GPIO_BANK_STRIDE apart.
++//
++#define RP1_GPIO_BANK_STRIDE                        0x4000
++#define RP1_GPIO_BANK0_FIRST                        0
++#define RP1_GPIO_BANK1_FIRST                        28
++#define RP1_GPIO_BANK2_FIRST                        34
++#define RP1_GPIO_COUNT                              54
++
++// Offsets from RP1_IO_BANKn_BASE
++#define RP1_IO_BANK_STATUS(Index)                   ((Index) * 8)
++#define RP1_IO_BANK_CTRL(Index)                     ((Index) * 8 + 4)
++#define RP1_IO_BANK_CTRL_FUNCSEL_MASK               0x1f
++#define RP1_IO_BANK_CTRL_FUNCSEL_NONE               0x1f
++#define RP1_IO_BANK_CTRL_OUTOVER_MASK               (BIT13 | BIT12)
++#define RP1_IO_BANK_CTRL_OEOVER_MASK                (BIT15 | BIT14)
++
++// Offsets from RP1_SYS_RIOn_BASE
++#define RP1_RIO_OUT                                 0x0
++#define RP1_RIO_OE                                  0x4
++#define RP1_RIO_SYNC_IN                             0x8
++
++// Offsets from RP1_PADS_BANKn_BASE
++#define RP1_PADS_GPIO(Index)                        ((Index) * 4 + 4)
++#define RP1_PADS_GPIO_SLEWFAST                      BIT0
++#define RP1_PADS_GPIO_SCHMITT                       BIT1
++#define RP1_PADS_GPIO_PULL_SHIFT                    2
++#define RP1_PADS_GPIO_PULL_MASK                     (BIT3 | BIT2)
++#define RP1_PADS_GPIO_DRIVE_SHIFT                   4
++#define RP1_PADS_GPIO_DRIVE_MASK                    (BIT5 | BIT4)
++#define RP1_PADS_GPIO_IE                            BIT6
++#define RP1_PADS_GPIO_OD                            BIT7
++
++//
++// PWM registers
++//
++#define RP1_PWM_CHANNEL_COUNT                       4
++
++#define RP1_PWM_GLOBAL_CTRL                         0x00
++#define RP1_PWM_GLOBAL_CTRL_SET_UPDATE              BIT31
++#define RP1_PWM_GLOBAL_CTRL_CHAN_EN(Channel)        (1 << (Channel))
++#define RP1_PWM_CHAN_CTRL(Channel)                  (0x14 + (Channel) * 0x10)
++#define RP1_PWM_CHAN_CTRL_FIFO_POP_MASK             BIT8
++#define RP1_PWM_CHAN_CTRL_INVERT                    BIT3
++#define RP1_PWM_CHAN_CTRL_MODE_TRAILING_EDGE        0x1
++#define RP1_PWM_CHAN_RANGE(Channel)                 (0x18 + (Channel) * 0x10)
++#define RP1_PWM_CHAN_PHASE(Channel)                 (0x1c + (Channel) * 0x10)
++#define RP1_PWM_CHAN_DUTY(Channel)                  (0x20 + (Channel) * 0x10)
++
++//
++// Ethernet MAC wrapper registers, offsets from RP1_ETH_CFG_BASE
++//
++#define RP1_ETH_CFG_CLKGEN                          0x14
++#define RP1_ETH_CFG_CLKGEN_ENABLE                   BIT7
++#define RP1_ETH_CFG_CLKGEN_KILL                     BIT6
++#define RP1_ETH_CFG_CLKGEN_SPEED_OVERRIDE_EN        BIT3
++
+ #endif // __RP1_H__
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1ClockLib/Rp1ClockLib.c b/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1ClockLib/Rp1ClockLib.c
+new file mode 100644
+index 0000000..c491159
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1ClockLib/Rp1ClockLib.c
+@@ -0,0 +1,157 @@
++/** @file
++ *
++ *  RP1 peripheral clocks.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++#include <Library/DebugLib.h>
++#include <Library/IoLib.h>
++#include <Library/Rp1ClockLib.h>
++#include <Library/TimerLib.h>
++#include <Rp1.h>
++
++/**
++  Start a clock generator, undivided, from one of its auxiliary sources.
++
++  @param[in] Clock      Address of the clock generator.
++  @param[in] AuxSource  Auxiliary source.
++  @param[in] HasFrac    The generator has a fractional divider.
++
++**/
++STATIC
++VOID
++Rp1ClockStart (
++  IN UINTN    Clock,
++  IN UINT32   AuxSource,
++  IN BOOLEAN  HasFrac
++  )
++{
++  UINT32  Ctrl;
++
++  Ctrl  = MmioRead32 (Clock + RP1_CLK_CTRL);
++  Ctrl &= ~(UINT32)(RP1_CLK_CTRL_ENABLE | RP1_CLK_CTRL_AUXSRC_MASK);
++  Ctrl |= AuxSource << RP1_CLK_CTRL_AUXSRC_SHIFT;
++
++  //
++  // The source and divider must not change while the clock is running.
++  //
++  MmioAnd32 (Clock + RP1_CLK_CTRL, ~(UINT32)RP1_CLK_CTRL_ENABLE);
++  MicroSecondDelay (1);
++
++  MmioWrite32 (Clock + RP1_CLK_DIV_INT, 1);
++  if (HasFrac) {
++    MmioWrite32 (Clock + RP1_CLK_DIV_FRAC, 0);
++  }
++
++  MmioWrite32 (Clock + RP1_CLK_CTRL, Ctrl);
++  MmioWrite32 (Clock + RP1_CLK_CTRL, Ctrl | RP1_CLK_CTRL_ENABLE);
++}
++
++/**
++  Run the Ethernet transmit clock at RP1_ETH_CLOCK_HZ, and the time stamp
++  unit clock from the crystal.
++
++  @param[in] Rp1Base  CPU address of the RP1 peripheral window.
++
++  @retval EFI_SUCCESS      The clocks are running.
++  @retval EFI_NOT_READY    The system PLL is not locked.
++  @retval EFI_UNSUPPORTED  The rate cannot be derived from the system PLL.
++
++**/
++EFI_STATUS
++EFIAPI
++Rp1ClockEnableEthernet (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base
++  )
++{
++  UINTN   Pll;
++  UINT64  VcoHz;
++  UINT32  Divider;
++  UINT32  Sec;
++  UINT32  NewSec;
++
++  Pll = (UINTN)Rp1Base + RP1_PLL_SYS_BASE;
++
++  //
++  // The system PLL is started by RP1's own firmware, and also feeds the
++  // interconnect. If it isn't running there is a bigger problem than
++  // Ethernet, so don't try to start it here.
++  //
++  if ((MmioRead32 (Pll + RP1_PLL_CS) & RP1_PLL_CS_LOCK) == 0) {
++    DEBUG ((DEBUG_ERROR, "%a: PLL_SYS is not locked!\n", __func__));
++    return EFI_NOT_READY;
++  }
++
++  VcoHz = LShiftU64 (MmioRead32 (Pll + RP1_PLL_FBDIV_INT), RP1_PLL_FBDIV_FRAC_BITS) +
++          MmioRead32 (Pll + RP1_PLL_FBDIV_FRAC);
++  VcoHz = RShiftU64 (MultU64x32 (VcoHz, RP1_XOSC_FREQUENCY_HZ), RP1_PLL_FBDIV_FRAC_BITS);
++
++  Divider = (UINT32)DivU64x32 (VcoHz, RP1_ETH_CLOCK_HZ);
++  if ((MultU64x32 (RP1_ETH_CLOCK_HZ, Divider) != VcoHz) ||
++      (Divider < RP1_PLL_SEC_DIV_MIN) ||
++      (Divider > RP1_PLL_SEC_DIV_MAX))
++  {
++    DEBUG ((DEBUG_ERROR, "%a: Can't derive 125 MHz from PLL_SYS at %lu Hz\n", __func__, VcoHz));
++    return EFI_UNSUPPORTED;
++  }
++
++  Sec    = MmioRead32 (Pll + RP1_PLL_SEC);
++  NewSec = (Sec & ~(UINT32)(RP1_PLL_SEC_RST | RP1_PLL_SEC_DIV_MASK)) |
++           (Divider << RP1_PLL_SEC_DIV_SHIFT);
++  if (Sec != NewSec) {
++    //
++    // The divider can only be changed while held in reset, for at least
++    // 10 of its output cycles.
++    //
++    MmioWrite32 (Pll + RP1_PLL_SEC, NewSec | RP1_PLL_SEC_RST);
++    MicroSecondDelay (1);
++    MmioWrite32 (Pll + RP1_PLL_SEC, NewSec);
++  }
++
++  Rp1ClockStart (
++    (UINTN)Rp1Base + RP1_CLOCKS_MAIN_BASE + RP1_CLK_ETH,
++    RP1_CLK_ETH_AUXSRC_PLL_SYS_SEC,
++    FALSE
++    );
++  Rp1ClockStart (
++    (UINTN)Rp1Base + RP1_CLOCKS_MAIN_BASE + RP1_CLK_ETH_TSU,
++    RP1_CLK_ETH_TSU_AUXSRC_XOSC,
++    FALSE
++    );
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Run the clock of a PWM controller at RP1_PWM_CLOCK_HZ.
++
++  @param[in] Rp1Base     CPU address of the RP1 peripheral window.
++  @param[in] Controller  PWM controller (0 or 1).
++
++  @retval EFI_SUCCESS            The clock is running.
++  @retval EFI_INVALID_PARAMETER  There is no such controller.
++
++**/
++EFI_STATUS
++EFIAPI
++Rp1ClockEnablePwm (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Controller
++  )
++{
++  if (Controller > 1) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Rp1ClockStart (
++    (UINTN)Rp1Base + RP1_CLOCKS_MAIN_BASE + ((Controller == 0) ? RP1_CLK_PWM0 : RP1_CLK_PWM1),
++    RP1_CLK_PWM_AUXSRC_XOSC,
++    TRUE
++    );
++
++  return EFI_SUCCESS;
++}
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1ClockLib/Rp1ClockLib.inf b/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1ClockLib/Rp1ClockLib.inf
+new file mode 100644
+index 0000000..8fe956f
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1ClockLib/Rp1ClockLib.inf
+@@ -0,0 +1,26 @@
++#/** @file
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++#
++#**/
++
++[Defines]
++  INF_VERSION                    = 0x0001001A
++  BASE_NAME                      = Rp1ClockLib
++  FILE_GUID                      = 986705B5-A075-4A3B-961F-9A502463C11B
++  MODULE_TYPE                    = BASE
++  VERSION_STRING                 = 1.0
++  LIBRARY_CLASS                  = Rp1ClockLib
++
++[Sources]
++  Rp1ClockLib.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec
++
++[LibraryClasses]
++  BaseLib
++  DebugLib
++  IoLib
++  TimerLib
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1GpioLib/Rp1GpioLib.c b/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1GpioLib/Rp1GpioLib.c
+new file mode 100644
+index 0000000..75c35c3
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1GpioLib/Rp1GpioLib.c
+@@ -0,0 +1,257 @@
++/** @file
++ *
++ *  RP1 GPIO.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#include <Uefi.h>
++#include <Library/DebugLib.h>
++#include <Library/IoLib.h>
++#include <Library/Rp1GpioLib.h>
++#include <Rp1.h>
++
++typedef struct {
++  UINTN    IoBank;
++  UINTN    Rio;
++  UINTN    Pads;
++  UINTN    Index; // Pin index within the bank
++} RP1_GPIO_PIN;
++
++STATIC
++RP1_GPIO_PIN
++Rp1GpioLocate (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin
++  )
++{
++  RP1_GPIO_PIN  Location;
++  UINTN         Bank;
++  UINTN         First;
++
++  ASSERT (Pin < RP1_GPIO_COUNT);
++
++  if (Pin >= RP1_GPIO_BANK2_FIRST) {
++    Bank  = 2;
++    First = RP1_GPIO_BANK2_FIRST;
++  } else if (Pin >= RP1_GPIO_BANK1_FIRST) {
++    Bank  = 1;
++    First = RP1_GPIO_BANK1_FIRST;
++  } else {
++    Bank  = 0;
++    First = RP1_GPIO_BANK0_FIRST;
++  }
++
++  Location.IoBank = (UINTN)Rp1Base + RP1_IO_BANK0_BASE + Bank * RP1_GPIO_BANK_STRIDE;
++  Location.Rio    = (UINTN)Rp1Base + RP1_SYS_RIO0_BASE + Bank * RP1_GPIO_BANK_STRIDE;
++  Location.Pads   = (UINTN)Rp1Base + RP1_PADS_BANK0_BASE + Bank * RP1_GPIO_BANK_STRIDE;
++  Location.Index  = Pin - First;
++
++  return Location;
++}
++
++/**
++  Atomically set or clear the bit of a pin in one of the RIO registers.
++**/
++STATIC
++VOID
++Rp1GpioRioWrite (
++  IN RP1_GPIO_PIN  *Location,
++  IN UINTN         Register,
++  IN BOOLEAN       Set
++  )
++{
++  MmioWrite32 (
++    Location->Rio + Register + (Set ? RP1_ATOMIC_SET : RP1_ATOMIC_CLR),
++    1U << Location->Index
++    );
++}
++
++/**
++  Select the function of a pin, and enable its pad.
++**/
++VOID
++EFIAPI
++Rp1GpioSetFunction (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin,
++  IN UINT32                Function
++  )
++{
++  RP1_GPIO_PIN  Location;
++
++  ASSERT ((Function <= RP1_GPIO_FUNCTION_ALT8) || (Function == RP1_GPIO_FUNCTION_NONE));
++
++  Location = Rp1GpioLocate (Rp1Base, Pin);
++
++  //
++  // Select the function first, so that enabling the pad's output does not
++  // briefly expose the previous one. Also let the function control the
++  // output: clear any overrides.
++  //
++  MmioAndThenOr32 (
++    Location.IoBank + RP1_IO_BANK_CTRL (Location.Index),
++    ~(UINT32)(RP1_IO_BANK_CTRL_FUNCSEL_MASK |
++              RP1_IO_BANK_CTRL_OUTOVER_MASK |
++              RP1_IO_BANK_CTRL_OEOVER_MASK),
++    Function
++    );
++  MmioAndThenOr32 (
++    Location.Pads + RP1_PADS_GPIO (Location.Index),
++    ~(UINT32)RP1_PADS_GPIO_OD,
++    RP1_PADS_GPIO_IE
++    );
++}
++
++/**
++  Get the function of a pin.
++**/
++UINT32
++EFIAPI
++Rp1GpioGetFunction (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin
++  )
++{
++  RP1_GPIO_PIN  Location;
++
++  Location = Rp1GpioLocate (Rp1Base, Pin);
++
++  return MmioRead32 (Location.IoBank + RP1_IO_BANK_CTRL (Location.Index)) &
++         RP1_IO_BANK_CTRL_FUNCSEL_MASK;
++}
++
++/**
++  Select the pull resistor of a pin.
++**/
++VOID
++EFIAPI
++Rp1GpioSetPull (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin,
++  IN RP1_GPIO_PULL         Pull
++  )
++{
++  RP1_GPIO_PIN  Location;
++
++  Location = Rp1GpioLocate (Rp1Base, Pin);
++
++  MmioAndThenOr32 (
++    Location.Pads + RP1_PADS_GPIO (Location.Index),
++    ~(UINT32)RP1_PADS_GPIO_PULL_MASK,
++    ((UINT32)Pull << RP1_PADS_GPIO_PULL_SHIFT) & RP1_PADS_GPIO_PULL_MASK
++    );
++}
++
++/**
++  Select the drive strength of a pin.
++**/
++VOID
++EFIAPI
++Rp1GpioSetDrive (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin,
++  IN RP1_GPIO_DRIVE        Drive
++  )
++{
++  RP1_GPIO_PIN  Location;
++
++  Location = Rp1GpioLocate (Rp1Base, Pin);
++
++  MmioAndThenOr32 (
++    Location.Pads + RP1_PADS_GPIO (Location.Index),
++    ~(UINT32)RP1_PADS_GPIO_DRIVE_MASK,
++    ((UINT32)Drive << RP1_PADS_GPIO_DRIVE_SHIFT) & RP1_PADS_GPIO_DRIVE_MASK
++    );
++}
++
++/**
++  Make a pin a GPIO input.
++**/
++VOID
++EFIAPI
++Rp1GpioSetInput (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin
++  )
++{
++  RP1_GPIO_PIN  Location;
++
++  Location = Rp1GpioLocate (Rp1Base, Pin);
++
++  Rp1GpioRioWrite (&Location, RP1_RIO_OE, FALSE);
++  Rp1GpioSetFunction (Rp1Base, Pin, RP1_GPIO_FUNCTION_GPIO);
++}
++
++/**
++  Make a pin a GPIO output that drives the given level. The pin does not
++  glitch to the opposite level.
++**/
++VOID
++EFIAPI
++Rp1GpioSetOutput (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin,
++  IN BOOLEAN               High
++  )
++{
++  RP1_GPIO_PIN  Location;
++
++  Location = Rp1GpioLocate (Rp1Base, Pin);
++
++  Rp1GpioRioWrite (&Location, RP1_RIO_OUT, High);
++  Rp1GpioRioWrite (&Location, RP1_RIO_OE, TRUE);
++  Rp1GpioSetFunction (Rp1Base, Pin, RP1_GPIO_FUNCTION_GPIO);
++}
++
++/**
++  Check whether the GPIO function drives a pin.
++**/
++BOOLEAN
++EFIAPI
++Rp1GpioIsOutput (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin
++  )
++{
++  RP1_GPIO_PIN  Location;
++
++  Location = Rp1GpioLocate (Rp1Base, Pin);
++
++  return (MmioRead32 (Location.Rio + RP1_RIO_OE) & (1U << Location.Index)) != 0;
++}
++
++/**
++  Get the level that the GPIO function drives, or would drive, on a pin.
++**/
++BOOLEAN
++EFIAPI
++Rp1GpioGetOutputLevel (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin
++  )
++{
++  RP1_GPIO_PIN  Location;
++
++  Location = Rp1GpioLocate (Rp1Base, Pin);
++
++  return (MmioRead32 (Location.Rio + RP1_RIO_OUT) & (1U << Location.Index)) != 0;
++}
++
++/**
++  Read the level of a pin.
++**/
++BOOLEAN
++EFIAPI
++Rp1GpioRead (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Pin
++  )
++{
++  RP1_GPIO_PIN  Location;
++
++  Location = Rp1GpioLocate (Rp1Base, Pin);
++
++  return (MmioRead32 (Location.Rio + RP1_RIO_SYNC_IN) & (1U << Location.Index)) != 0;
++}
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1GpioLib/Rp1GpioLib.inf b/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1GpioLib/Rp1GpioLib.inf
+new file mode 100644
+index 0000000..172c299
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1GpioLib/Rp1GpioLib.inf
+@@ -0,0 +1,24 @@
++#/** @file
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++#
++#**/
++
++[Defines]
++  INF_VERSION                    = 0x0001001A
++  BASE_NAME                      = Rp1GpioLib
++  FILE_GUID                      = 1969F52F-3182-4136-B8CD-1FAF5E760B7D
++  MODULE_TYPE                    = BASE
++  VERSION_STRING                 = 1.0
++  LIBRARY_CLASS                  = Rp1GpioLib
++
++[Sources]
++  Rp1GpioLib.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec
++
++[LibraryClasses]
++  DebugLib
++  IoLib
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1PwmLib/Rp1PwmLib.c b/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1PwmLib/Rp1PwmLib.c
+new file mode 100644
+index 0000000..b86ced9
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1PwmLib/Rp1PwmLib.c
+@@ -0,0 +1,136 @@
++/** @file
++ *
++ *  RP1 PWM.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++#include <Library/IoLib.h>
++#include <Library/Rp1ClockLib.h>
++#include <Library/Rp1PwmLib.h>
++#include <Rp1.h>
++
++#define NS_PER_TICK  (1000000000 / RP1_PWM_CLOCK_HZ)
++
++STATIC
++UINTN
++Rp1PwmBase (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Controller
++  )
++{
++  return (UINTN)Rp1Base + ((Controller == 0) ? RP1_PWM0_BASE : RP1_PWM1_BASE);
++}
++
++/**
++  Start a mark-space PWM output, or change one that is running.
++
++  The caller must route the output to a pin with Rp1GpioSetFunction ().
++
++  @param[in] Rp1Base     CPU address of the RP1 peripheral window, as
++                         returned by RP1_BUS_PROTOCOL.GetPeripheralBase ().
++  @param[in] Controller  PWM controller (0 or 1).
++  @param[in] Channel     Channel of the controller (0 to 3).
++  @param[in] PeriodNs    Period, in nanoseconds.
++  @param[in] DutyNs      Active time in each period, in nanoseconds. The
++                         output is always active if this equals PeriodNs.
++  @param[in] ActiveLow   The active level is low, instead of high.
++
++  @retval EFI_SUCCESS            The output is running.
++  @retval EFI_INVALID_PARAMETER  There is no such output, the period is too
++                                 short or too long, or the duty is longer
++                                 than the period.
++
++**/
++EFI_STATUS
++EFIAPI
++Rp1PwmStart (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Controller,
++  IN UINTN                 Channel,
++  IN UINT64                PeriodNs,
++  IN UINT64                DutyNs,
++  IN BOOLEAN               ActiveLow
++  )
++{
++  UINTN   Pwm;
++  UINT64  Period;
++  UINT64  Duty;
++  UINT32  Enable;
++
++  if ((Controller > 1) || (Channel >= RP1_PWM_CHANNEL_COUNT) || (DutyNs > PeriodNs)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Period = DivU64x32 (PeriodNs, NS_PER_TICK);
++  Duty   = DivU64x32 (DutyNs, NS_PER_TICK);
++  if ((Period < 2) || (Period > MAX_UINT32)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Pwm    = Rp1PwmBase (Rp1Base, Controller);
++  Enable = RP1_PWM_GLOBAL_CTRL_CHAN_EN (Channel);
++
++  //
++  // The clock is shared by all channels of the controller, so leave it
++  // alone if any of them is running.
++  //
++  if ((MmioRead32 (Pwm + RP1_PWM_GLOBAL_CTRL) &
++       (RP1_PWM_GLOBAL_CTRL_CHAN_EN (RP1_PWM_CHANNEL_COUNT) - 1)) == 0)
++  {
++    Rp1ClockEnablePwm (Rp1Base, Controller);
++  }
++
++  MmioWrite32 (
++    Pwm + RP1_PWM_CHAN_CTRL (Channel),
++    RP1_PWM_CHAN_CTRL_FIFO_POP_MASK |
++    RP1_PWM_CHAN_CTRL_MODE_TRAILING_EDGE |
++    (ActiveLow ? RP1_PWM_CHAN_CTRL_INVERT : 0)
++    );
++  //
++  // The counter runs from 0 to RANGE inclusive, and the output is active
++  // while it is less than DUTY. So the output is always active when the duty
++  // equals the period.
++  //
++  MmioWrite32 (Pwm + RP1_PWM_CHAN_RANGE (Channel), (UINT32)(Period - 1));
++  MmioWrite32 (Pwm + RP1_PWM_CHAN_PHASE (Channel), 0);
++  MmioWrite32 (Pwm + RP1_PWM_CHAN_DUTY (Channel), (UINT32)Duty);
++  MmioOr32 (Pwm + RP1_PWM_GLOBAL_CTRL, RP1_PWM_GLOBAL_CTRL_SET_UPDATE | Enable);
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Stop a PWM output.
++
++  @param[in] Rp1Base     CPU address of the RP1 peripheral window.
++  @param[in] Controller  PWM controller (0 or 1).
++  @param[in] Channel     Channel of the controller (0 to 3).
++
++  @retval EFI_SUCCESS            The output is stopped.
++  @retval EFI_INVALID_PARAMETER  There is no such output.
++
++**/
++EFI_STATUS
++EFIAPI
++Rp1PwmStop (
++  IN EFI_PHYSICAL_ADDRESS  Rp1Base,
++  IN UINTN                 Controller,
++  IN UINTN                 Channel
++  )
++{
++  if ((Controller > 1) || (Channel >= RP1_PWM_CHANNEL_COUNT)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  MmioAndThenOr32 (
++    Rp1PwmBase (Rp1Base, Controller) + RP1_PWM_GLOBAL_CTRL,
++    ~(UINT32)RP1_PWM_GLOBAL_CTRL_CHAN_EN (Channel),
++    RP1_PWM_GLOBAL_CTRL_SET_UPDATE
++    );
++
++  return EFI_SUCCESS;
++}
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1PwmLib/Rp1PwmLib.inf b/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1PwmLib/Rp1PwmLib.inf
+new file mode 100644
+index 0000000..1ac427a
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Library/Rp1PwmLib/Rp1PwmLib.inf
+@@ -0,0 +1,25 @@
++#/** @file
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++#
++#**/
++
++[Defines]
++  INF_VERSION                    = 0x0001001A
++  BASE_NAME                      = Rp1PwmLib
++  FILE_GUID                      = 1F2DD96F-8AB9-44ED-B45B-F91EAA3A35E5
++  MODULE_TYPE                    = BASE
++  VERSION_STRING                 = 1.0
++  LIBRARY_CLASS                  = Rp1PwmLib
++
++[Sources]
++  Rp1PwmLib.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec
++
++[LibraryClasses]
++  BaseLib
++  IoLib
++  Rp1ClockLib
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec b/Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec
+index ce74ec7..e351e53 100644
+--- a/Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec
+@@ -15,6 +15,16 @@
+ [Includes]
+   Include
+ 
++[LibraryClasses]
++  ##  @libraryclass  Configures the clock generators of the RP1 peripherals.
++  Rp1ClockLib|Include/Library/Rp1ClockLib.h
++
++  ##  @libraryclass  Controls the RP1 GPIO pins.
++  Rp1GpioLib|Include/Library/Rp1GpioLib.h
++
++  ##  @libraryclass  Controls the RP1 PWM outputs.
++  Rp1PwmLib|Include/Library/Rp1PwmLib.h
++
+ [Guids]
+   gRpiSiliconTokenSpaceGuid = { 0x0b3ce57a, 0xa82b, 0x4ada, { 0x8f, 0xb5, 0x52, 0xc8, 0x72, 0x30, 0x1f, 0xdb } }
+ 
+-- 
+2.43.0
+

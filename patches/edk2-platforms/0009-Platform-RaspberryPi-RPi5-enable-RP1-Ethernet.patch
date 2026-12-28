@@ -1,0 +1,139 @@
+From 2a10a457094e41abe9f7e8d19552b1f7773edfa5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 01:08:36 +0000
+Subject: [PATCH 09/10] Platform/RaspberryPi/RPi5: enable RP1 Ethernet
+
+All boards with RP1 have the PHY at MDIO address 1, and its reset on RP1
+GPIO 32. The MAC address comes from the VPU firmware.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01637Dg6UwDvVRehiofm12hX
+---
+ .../RPi5/Drivers/RpiPlatformDxe/Peripherals.c | 47 +++++++++++++++++++
+ .../Drivers/RpiPlatformDxe/RpiPlatformDxe.inf |  3 ++
+ Platform/RaspberryPi/RPi5/RPi5.dsc            |  1 +
+ Platform/RaspberryPi/RPi5/RPi5.fdf            |  1 +
+ 4 files changed, 52 insertions(+)
+
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Peripherals.c b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Peripherals.c
+index 1bc0e4d..f6eeb91 100644
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Peripherals.c
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Peripherals.c
+@@ -10,11 +10,14 @@
+ #include <IndustryStandard/Bcm2712.h>
+ #include <IndustryStandard/Bcm2712Pinctrl.h>
+ #include <IndustryStandard/Bcm2712D0Pinctrl.h>
++#include <Library/BaseMemoryLib.h>
+ #include <Library/Bcm2712GpioLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Library/UefiRuntimeServicesTableLib.h>
+ #include <Protocol/BrcmStbSdhciDevice.h>
++#include <Protocol/Rp1EthernetPlatform.h>
++#include <Protocol/RpiFirmware.h>
+ 
+ #include "Peripherals.h"
+ #include "ConfigTable.h"
+@@ -141,6 +144,49 @@ RegisterPciePlatform (
+   return Status;
+ }
+ 
++STATIC RP1_ETHERNET_PLATFORM_PROTOCOL  mRp1Ethernet = {
++  .PhyAddress   = 1,
++  .PhyResetGpio = 32
++};
++
++STATIC
++EFI_STATUS
++EFIAPI
++RegisterRp1Ethernet (
++  VOID
++  )
++{
++  EFI_STATUS                      Status;
++  EFI_HANDLE                      Handle = NULL;
++  RASPBERRY_PI_FIRMWARE_PROTOCOL  *Firmware;
++  UINT8                           MacAddress[6];
++
++  Status = gBS->LocateProtocol (
++                  &gRaspberryPiFirmwareProtocolGuid,
++                  NULL,
++                  (VOID **)&Firmware
++                  );
++  if (!EFI_ERROR (Status)) {
++    Status = Firmware->GetMacAddress (MacAddress);
++  }
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "%a: Failed to get MAC address. Status=%r\n", __func__, Status));
++    return Status;
++  }
++
++  CopyMem (&mRp1Ethernet.MacAddress, MacAddress, sizeof (MacAddress));
++
++  Status = gBS->InstallMultipleProtocolInterfaces (
++                  &Handle,
++                  &gRp1EthernetPlatformProtocolGuid,
++                  &mRp1Ethernet,
++                  NULL
++                  );
++  ASSERT_EFI_ERROR (Status);
++
++  return Status;
++}
++
+ EFI_STATUS
+ EFIAPI
+ SetupPeripherals (
+@@ -151,6 +197,7 @@ SetupPeripherals (
+ 
+   RegisterSdControllers ();
+   RegisterPciePlatform ();
++  RegisterRp1Ethernet ();
+ 
+   return EFI_SUCCESS;
+ }
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.inf b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.inf
+index d667f3c..998e91d 100644
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.inf
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.inf
+@@ -60,6 +60,8 @@
+   gRp1BusProtocolGuid                         ## CONSUMES
+   gEfiPciIoProtocolGuid                       ## CONSUMES
+   gBcm2712PciePlatformProtocolGuid            ## PRODUCES
++  gRaspberryPiFirmwareProtocolGuid            ## CONSUMES
++  gRp1EthernetPlatformProtocolGuid            ## PRODUCES
+ 
+ [Pcd]
+   gRaspberryPiTokenSpaceGuid.PcdSystemTableMode
+@@ -68,3 +70,4 @@
+   gEfiVariableArchProtocolGuid
+   AND gEfiVariableWriteArchProtocolGuid
+   AND gEfiAcpiSdtProtocolGuid
++  AND gRaspberryPiFirmwareProtocolGuid
+diff --git a/Platform/RaspberryPi/RPi5/RPi5.dsc b/Platform/RaspberryPi/RPi5/RPi5.dsc
+index 04ed661..b576113 100644
+--- a/Platform/RaspberryPi/RPi5/RPi5.dsc
++++ b/Platform/RaspberryPi/RPi5/RPi5.dsc
+@@ -694,6 +694,7 @@
+   # RP1 I/O bridge
+   #
+   Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.inf
++  Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Rp1EthDxe.inf
+ 
+   #
+   # NVMe boot devices
+diff --git a/Platform/RaspberryPi/RPi5/RPi5.fdf b/Platform/RaspberryPi/RPi5/RPi5.fdf
+index 8d79e45..2d20a54 100644
+--- a/Platform/RaspberryPi/RPi5/RPi5.fdf
++++ b/Platform/RaspberryPi/RPi5/RPi5.fdf
+@@ -293,6 +293,7 @@ READ_LOCK_STATUS   = TRUE
+   # RP1 I/O bridge
+   #
+   INF Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.inf
++  INF Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1EthDxe/Rp1EthDxe.inf
+ 
+   #
+   # NVMe boot devices
+-- 
+2.43.0
+

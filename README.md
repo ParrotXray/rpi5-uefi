@@ -1,7 +1,11 @@
 # End of support notice
 This repository is no longer maintained and has been archived.
 
-The firmware provided here was originally tested on early Raspberry Pi 5B models with the BCM2712C1 SoC. Boards with the BCM2712D0 SoC (for example the 2 GB and 16 GB models) failed to boot an OS: the D0 has smaller pin controllers with a different pin map, and the C1 pin tables wrote past them, leaving an SError that the OS takes as soon as it starts. The patches in `patches/edk2-platforms` (applied by `build.sh`) add the D0 pin tables, the D0 UART interrupt, and a fix for the hidden MCFG that broke Linux's view of the ACPI tables; the D0 device tree is shipped alongside the C1 one. They were tested on a 16 GB D0 board; reports from C1 boards are welcome. Recent EEPROM firmware has also been reported to break the graphical output in UEFI.
+The firmware provided here was originally tested on early Raspberry Pi 5B models with the BCM2712C1 SoC. Boards with the BCM2712D0 SoC (for example the 2 GB and 16 GB models) failed to boot an OS: the D0 has smaller pin controllers with a different pin map, and the C1 pin tables wrote past them, leaving an SError that the OS takes as soon as it starts. The patches in `patches/edk2-platforms` (applied by `build.sh`) add the D0 pin tables, the D0 UART interrupt, and a fix for the hidden MCFG that broke Linux's view of the ACPI tables; the D0 device tree is shipped alongside the C1 one. They were tested on a 16 GB D0 board; reports from C1 boards are welcome.
+
+Later patches in the same directory add support for the RP1 Ethernet port, GPIO pins and fan (PWM) in UEFI. These have only been tested in an emulator so far, so reports from any board are welcome.
+
+Recent EEPROM firmware has also been reported to break the graphical output in UEFI.
 
 If you are still interested in running UEFI on these boards, please contact Raspberry Pi for further support.
 
@@ -58,6 +62,14 @@ The PCIe connector is limited to Gen 2 speed by default. For other modes, go to 
 > [!NOTE]
 > Raspberry Pi 5 is not officially rated for PCIe Gen 3. Some devices and adapters may run into reliability issues at this speed, either due to signal integrity or insufficient power.
 
+## Cooling fan
+By default, the fan follows the SoC temperature while in UEFI: it's off below 50 °C, and speeds up at 60, 67.5 and 75 °C. To use a fixed speed instead, go to `Device Manager`->`Raspberry Pi Configuration`->`Cooling Fan` and change `Fan Control`.
+
+When the OS boots, the fan is left running at `Fan Speed in OS`, which is 100% by default. In Device Tree mode, the fan driver of the RPi kernel then takes over. In ACPI mode nothing controls the fan, so it stays at that speed. If you lower it, make sure that the cooling is still sufficient under full load.
+
+## Ethernet
+The Ethernet port can be used within UEFI, for example to boot from the network. It isn't exposed to the OS in ACPI mode.
+
 ## Linux
 * If you're getting a Synchronous Exception when booting certain distros, go to `Device Manager`->`EFI Memory Attribute Protocol` and untick `Enable Protocol`.
 
@@ -93,9 +105,9 @@ The included DTB is meant for the RPi downstream 6.1.y kernel.
 | Device | Status | Notes |
 | --- | --- | --- |
 | RP1 USB                            | 🟢 Working     | |
-| RP1 Ethernet                       | 🔴 Not working | |
-| RP1 GPIO                           | 🔴 Not working | |
-| RP1 PWM                            | 🔴 Not working | Fan control |
+| RP1 Ethernet                       | 🟡 Untested    | 10/100/1000 Mb/s, network boot (PXE, HTTP). Not tested on hardware yet. |
+| RP1 GPIO                           | 🟡 Untested    | 40-pin header, via the `EMBEDDED_GPIO` protocol. Not tested on hardware yet. |
+| RP1 PWM                            | 🟡 Untested    | [Fan control](#cooling-fan). Not tested on hardware yet. |
 | PCIe                               | 🟢 Working     | |
 | SD                                 | 🟢 Working     | SD cards up to SDR104. eMMC support is unknown. |
 | Display                            | 🟢 Working     | HDMI, driven by the VPU firmware. |

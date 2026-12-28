@@ -62,14 +62,21 @@ if [ ${MACHINE_TYPE} != 'aarch64' ]; then
 fi
 
 #
-# Apply the local fixes to the edk2-platforms submodule (its upstream is
-# archived). A patch that is already applied is skipped.
+# Apply the local patches to the edk2-platforms submodule (its upstream is
+# archived). They are a series, so look for the last one that is already
+# applied, and continue from there. The ones before it can't be checked by
+# themselves, as later ones may change the same lines.
 #
-for patch in patches/edk2-platforms/*.patch; do
-    [ -e "${patch}" ] || continue
-    if git -C edk2-platforms apply --reverse --check "../${patch}" 2>/dev/null; then
-        continue
+PATCHES=(patches/edk2-platforms/*.patch)
+APPLIED=${#PATCHES[@]}
+while [ ${APPLIED} -gt 0 ]; do
+    if git -C edk2-platforms apply --reverse --check "../${PATCHES[APPLIED - 1]}" 2>/dev/null; then
+        break
     fi
+    APPLIED=$((APPLIED - 1))
+done
+for patch in "${PATCHES[@]:APPLIED}"; do
+    [ -e "${patch}" ] || continue
     echo "Applying ${patch}"
     git -C edk2-platforms apply "../${patch}" || exit
 done

@@ -1,0 +1,380 @@
+From c5e89ee3ad4cef13f4a8cd979426cd4025543cc8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 01:08:35 +0000
+Subject: [PATCH 06/10] Silicon/RaspberryPi/RpiSiliconPkg: Rp1BusDxe: expose
+ the GPIO pins
+
+Install the EMBEDDED_GPIO protocol on the RP1 handle, so that other
+drivers and applications can use the pins of the 40-pin header.
+
+Also remove an uninstall from the error path of Start (). The protocol
+is never installed when that path is taken, and the arguments were those
+of CloseProtocol ().
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01637Dg6UwDvVRehiofm12hX
+---
+ .../RpiSiliconPkg/Drivers/Rp1BusDxe/Gpio.c    | 228 ++++++++++++++++++
+ .../Drivers/Rp1BusDxe/Rp1BusDxe.c             |  13 +-
+ .../Drivers/Rp1BusDxe/Rp1BusDxe.h             |   7 +
+ .../Drivers/Rp1BusDxe/Rp1BusDxe.inf           |   5 +
+ 4 files changed, 246 insertions(+), 7 deletions(-)
+ create mode 100644 Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Gpio.c
+
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Gpio.c b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Gpio.c
+new file mode 100644
+index 0000000..168d993
+--- /dev/null
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Gpio.c
+@@ -0,0 +1,228 @@
++/** @file
++ *
++ *  EMBEDDED_GPIO protocol for the RP1 GPIO pins.
++ *
++ *  Pins are numbered 0-53, as in the RP1 datasheet. 0-27 are on the 40-pin
++ *  header, the others are used on-board.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#include <Uefi.h>
++#include <Library/Rp1GpioLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Rp1.h>
++
++#include "Rp1BusDxe.h"
++
++/**
++  Gets the state of a GPIO pin.
++
++  @param[in]  This   Pointer to the protocol.
++  @param[in]  Gpio   Pin to read.
++  @param[out] Value  0 if the pin is low, 1 if it is high.
++
++  @retval EFI_SUCCESS            The state was returned in Value.
++  @retval EFI_INVALID_PARAMETER  There is no such pin, or Value is NULL.
++
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1GpioProtocolGet (
++  IN  EMBEDDED_GPIO      *This,
++  IN  EMBEDDED_GPIO_PIN  Gpio,
++  OUT UINTN              *Value
++  )
++{
++  if ((This == NULL) || (Gpio >= RP1_GPIO_COUNT) || (Value == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  *Value = Rp1GpioRead (RP1_BUS_DATA_FROM_GPIO (This)->PeripheralBase, Gpio) ? 1 : 0;
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Sets the mode of a GPIO pin.
++
++  GPIO_MODE_SPECIAL_FUNCTION_n selects alternate function "an" of the RP1
++  datasheet. a5 is the GPIO function itself, so it can only be selected with
++  the input and output modes. The protocol can't express a0, a1 and a8.
++
++  @param[in] This  Pointer to the protocol.
++  @param[in] Gpio  Pin to modify.
++  @param[in] Mode  Mode to set.
++
++  @retval EFI_SUCCESS            The mode was set.
++  @retval EFI_INVALID_PARAMETER  There is no such pin.
++  @retval EFI_UNSUPPORTED        The mode is not supported.
++
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1GpioProtocolSet (
++  IN EMBEDDED_GPIO       *This,
++  IN EMBEDDED_GPIO_PIN   Gpio,
++  IN EMBEDDED_GPIO_MODE  Mode
++  )
++{
++  EFI_PHYSICAL_ADDRESS  Base;
++  EFI_TPL               OldTpl;
++  EFI_STATUS            Status;
++
++  if ((This == NULL) || (Gpio >= RP1_GPIO_COUNT)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Base   = RP1_BUS_DATA_FROM_GPIO (This)->PeripheralBase;
++  Status = EFI_SUCCESS;
++  OldTpl = gBS->RaiseTPL (TPL_NOTIFY);
++
++  switch (Mode) {
++    case GPIO_MODE_INPUT:
++      Rp1GpioSetInput (Base, Gpio);
++      break;
++
++    case GPIO_MODE_OUTPUT_0:
++      Rp1GpioSetOutput (Base, Gpio, FALSE);
++      break;
++
++    case GPIO_MODE_OUTPUT_1:
++      Rp1GpioSetOutput (Base, Gpio, TRUE);
++      break;
++
++    case GPIO_MODE_SPECIAL_FUNCTION_2:
++    case GPIO_MODE_SPECIAL_FUNCTION_3:
++    case GPIO_MODE_SPECIAL_FUNCTION_4:
++    case GPIO_MODE_SPECIAL_FUNCTION_6:
++    case GPIO_MODE_SPECIAL_FUNCTION_7:
++      Rp1GpioSetFunction (Base, Gpio, (UINT32)Mode);
++      break;
++
++    default:
++      Status = EFI_UNSUPPORTED;
++      break;
++  }
++
++  gBS->RestoreTPL (OldTpl);
++
++  return Status;
++}
++
++/**
++  Gets the mode of a GPIO pin.
++
++  @param[in]  This  Pointer to the protocol.
++  @param[in]  Gpio  Pin to query.
++  @param[out] Mode  Mode of the pin.
++
++  @retval EFI_SUCCESS            The mode was returned in Mode.
++  @retval EFI_INVALID_PARAMETER  There is no such pin, or Mode is NULL.
++  @retval EFI_UNSUPPORTED        The protocol can't express the current mode.
++
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1GpioProtocolGetMode (
++  IN  EMBEDDED_GPIO       *This,
++  IN  EMBEDDED_GPIO_PIN   Gpio,
++  OUT EMBEDDED_GPIO_MODE  *Mode
++  )
++{
++  EFI_PHYSICAL_ADDRESS  Base;
++  UINT32                Function;
++
++  if ((This == NULL) || (Gpio >= RP1_GPIO_COUNT) || (Mode == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Base     = RP1_BUS_DATA_FROM_GPIO (This)->PeripheralBase;
++  Function = Rp1GpioGetFunction (Base, Gpio);
++
++  switch (Function) {
++    case RP1_GPIO_FUNCTION_GPIO:
++      if (!Rp1GpioIsOutput (Base, Gpio)) {
++        *Mode = GPIO_MODE_INPUT;
++      } else if (Rp1GpioGetOutputLevel (Base, Gpio)) {
++        *Mode = GPIO_MODE_OUTPUT_1;
++      } else {
++        *Mode = GPIO_MODE_OUTPUT_0;
++      }
++
++      return EFI_SUCCESS;
++
++    case RP1_GPIO_FUNCTION_ALT2:
++    case RP1_GPIO_FUNCTION_ALT3:
++    case RP1_GPIO_FUNCTION_ALT4:
++    case RP1_GPIO_FUNCTION_ALT6:
++    case RP1_GPIO_FUNCTION_ALT7:
++      *Mode = (EMBEDDED_GPIO_MODE)Function;
++      return EFI_SUCCESS;
++
++    default:
++      return EFI_UNSUPPORTED;
++  }
++}
++
++/**
++  Sets the pull-up / pull-down resistor of a GPIO pin.
++
++  @param[in] This       Pointer to the protocol.
++  @param[in] Gpio       Pin to modify.
++  @param[in] Direction  Pull-up, pull-down, or none.
++
++  @retval EFI_SUCCESS            The resistor was set.
++  @retval EFI_INVALID_PARAMETER  There is no such pin or resistor.
++
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++Rp1GpioProtocolSetPull (
++  IN EMBEDDED_GPIO       *This,
++  IN EMBEDDED_GPIO_PIN   Gpio,
++  IN EMBEDDED_GPIO_PULL  Direction
++  )
++{
++  RP1_GPIO_PULL  Pull;
++  EFI_TPL        OldTpl;
++
++  if ((This == NULL) || (Gpio >= RP1_GPIO_COUNT)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  switch (Direction) {
++    case GPIO_PULL_NONE:
++      Pull = Rp1GpioPullNone;
++      break;
++
++    case GPIO_PULL_UP:
++      Pull = Rp1GpioPullUp;
++      break;
++
++    case GPIO_PULL_DOWN:
++      Pull = Rp1GpioPullDown;
++      break;
++
++    default:
++      return EFI_INVALID_PARAMETER;
++  }
++
++  OldTpl = gBS->RaiseTPL (TPL_NOTIFY);
++  Rp1GpioSetPull (RP1_BUS_DATA_FROM_GPIO (This)->PeripheralBase, Gpio, Pull);
++  gBS->RestoreTPL (OldTpl);
++
++  return EFI_SUCCESS;
++}
++
++CONST EMBEDDED_GPIO  mRp1GpioTemplate = {
++  Rp1GpioProtocolGet,
++  Rp1GpioProtocolSet,
++  Rp1GpioProtocolGetMode,
++  Rp1GpioProtocolSetPull
++};
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.c b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.c
+index aed8ae8..d3d92da 100644
+--- a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.c
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.c
+@@ -8,6 +8,7 @@
+ 
+ #include <Uefi.h>
+ #include <IndustryStandard/Pci.h>
++#include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/IoLib.h>
+ #include <Library/MemoryAllocationLib.h>
+@@ -232,6 +233,7 @@ Rp1BusDriverBindingStart (
+   Rp1Data->DriverBinding            = This;
+   Rp1Data->PciIo                    = PciIo;
+   Rp1Data->Rp1Bus.GetPeripheralBase = Rp1BusGetPeripheralBase;
++  CopyMem (&Rp1Data->Gpio, &mRp1GpioTemplate, sizeof (Rp1Data->Gpio));
+ 
+   Status = PciIo->GetBarAttributes (
+                     PciIo,
+@@ -253,6 +255,8 @@ Rp1BusDriverBindingStart (
+                   &ControllerHandle,
+                   &gRp1BusProtocolGuid,
+                   &Rp1Data->Rp1Bus,
++                  &gEmbeddedGpioProtocolGuid,
++                  &Rp1Data->Gpio,
+                   NULL
+                   );
+   if (EFI_ERROR (Status)) {
+@@ -280,13 +284,6 @@ Fail:
+          ControllerHandle
+          );
+ 
+-  gBS->UninstallMultipleProtocolInterfaces (
+-         ControllerHandle,
+-         &gRp1BusProtocolGuid,
+-         This->DriverBindingHandle,
+-         ControllerHandle
+-         );
+-
+   if (Rp1Data != NULL) {
+     FreePool (Rp1Data);
+   }
+@@ -401,6 +398,8 @@ Rp1BusDriverBindingStop (
+                     ControllerHandle,
+                     &gRp1BusProtocolGuid,
+                     Rp1Bus,
++                    &gEmbeddedGpioProtocolGuid,
++                    &(RP1_BUS_DATA_FROM_THIS (Rp1Bus))->Gpio,
+                     NULL
+                     );
+     ASSERT_EFI_ERROR (Status);
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.h b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.h
+index f75389a..d88b257 100644
+--- a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.h
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.h
+@@ -9,7 +9,11 @@
+ #ifndef __RP1_BUS_DXE_H__
+ #define __RP1_BUS_DXE_H__
+ 
++#include <Library/DebugLib.h>
++#include <Protocol/ComponentName.h>
++#include <Protocol/ComponentName2.h>
+ #include <Protocol/DriverBinding.h>
++#include <Protocol/EmbeddedGpio.h>
+ #include <Protocol/PciIo.h>
+ #include <Protocol/Rp1Bus.h>
+ 
+@@ -21,14 +25,17 @@ typedef struct {
+   EFI_DRIVER_BINDING_PROTOCOL    *DriverBinding;
+   EFI_PCI_IO_PROTOCOL            *PciIo;
+   RP1_BUS_PROTOCOL               Rp1Bus;
++  EMBEDDED_GPIO                  Gpio;
+   EFI_PHYSICAL_ADDRESS           PeripheralBase;
+   UINT32                         ChipId;
+ } RP1_BUS_DATA;
+ 
+ #define RP1_BUS_DATA_FROM_THIS(a)  CR (a, RP1_BUS_DATA, Rp1Bus, RP1_BUS_DATA_SIGNATURE)
++#define RP1_BUS_DATA_FROM_GPIO(a)  (CR (a, RP1_BUS_DATA, Gpio, RP1_BUS_DATA_SIGNATURE))
+ 
+ extern EFI_DRIVER_BINDING_PROTOCOL   mRp1BusDriverBinding;
+ extern EFI_COMPONENT_NAME_PROTOCOL   mRp1BusComponentName;
+ extern EFI_COMPONENT_NAME2_PROTOCOL  mRp1BusComponentName2;
++extern CONST EMBEDDED_GPIO           mRp1GpioTemplate;
+ 
+ #endif // __RP1_BUS_DXE_H__
+diff --git a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.inf b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.inf
+index 671ec77..2f019d2 100644
+--- a/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.inf
++++ b/Silicon/RaspberryPi/RpiSiliconPkg/Drivers/Rp1BusDxe/Rp1BusDxe.inf
+@@ -17,17 +17,21 @@
+ [Sources]
+   Rp1BusDxe.c
+   ComponentName.c
++  Gpio.c
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
+   MdeModulePkg/MdeModulePkg.dec
++  EmbeddedPkg/EmbeddedPkg.dec
+   Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec
+ 
+ [LibraryClasses]
++  BaseMemoryLib
+   DebugLib
+   IoLib
+   MemoryAllocationLib
+   NonDiscoverableDeviceRegistrationLib
++  Rp1GpioLib
+   UefiBootServicesTableLib
+   UefiDriverEntryPoint
+   UefiLib
+@@ -35,6 +39,7 @@
+ [Protocols]
+   gEfiPciIoProtocolGuid                         ## TO_START
+   gRp1BusProtocolGuid                           ## BY_START
++  gEmbeddedGpioProtocolGuid                     ## BY_START
+   gEdkiiNonDiscoverableDeviceProtocolGuid       ## BY_START
+   gEfiDevicePathProtocolGuid                    ## BY_START
+ 
+-- 
+2.43.0
+

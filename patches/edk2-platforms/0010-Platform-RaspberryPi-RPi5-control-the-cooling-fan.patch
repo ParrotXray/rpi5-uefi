@@ -1,0 +1,547 @@
+From 2173d986fe4579448b4d1875875241df8dcdbc03 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 01:08:36 +0000
+Subject: [PATCH 10/10] Platform/RaspberryPi/RPi5: control the cooling fan
+
+The fan is driven by channel 3 of RP1's PWM1, on RP1 GPIO 45. Make it
+follow the SoC temperature, with the thresholds and speeds of Raspberry
+Pi's device trees, or run it at a fixed speed. It runs at full speed if
+the temperature can't be read.
+
+No OS has a driver for the fan in ACPI mode, so it stays at the speed
+that it has at ExitBootServices. Set that to 100% by default, which is
+loud but safe, and add an option for it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01637Dg6UwDvVRehiofm12hX
+---
+ .../RPi5/Drivers/RpiPlatformDxe/Fan.c         | 293 ++++++++++++++++++
+ .../RPi5/Drivers/RpiPlatformDxe/Fan.h         |  34 ++
+ .../Drivers/RpiPlatformDxe/RpiPlatformDxe.c   |   3 +
+ .../Drivers/RpiPlatformDxe/RpiPlatformDxe.inf |   4 +
+ .../RpiPlatformDxe/RpiPlatformDxeHii.uni      |  20 ++
+ .../RpiPlatformDxe/RpiPlatformDxeHii.vfr      |  45 +++
+ .../RPi5/Include/RpiPlatformVarStoreData.h    |   8 +
+ 7 files changed, 407 insertions(+)
+ create mode 100644 Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Fan.c
+ create mode 100644 Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Fan.h
+
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Fan.c b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Fan.c
+new file mode 100644
+index 0000000..91c5832
+--- /dev/null
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Fan.c
+@@ -0,0 +1,293 @@
++/** @file
++ *
++ *  Cooling fan control.
++ *
++ *  The 4-pin fan connector (and the fan of the official cases and carrier
++ *  boards) is driven by an RP1 PWM output. By default the fan follows the SoC
++ *  temperature, using the same curve as Raspberry Pi OS.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#include <Uefi.h>
++#include <Guid/EventGroup.h>
++#include <Guid/RpiPlatformFormSetGuid.h>
++#include <Library/DebugLib.h>
++#include <Library/Rp1GpioLib.h>
++#include <Library/Rp1PwmLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
++#include <Protocol/Rp1Bus.h>
++#include <Protocol/RpiFirmware.h>
++
++#include "Fan.h"
++
++#define FAN_GPIO                 45
++#define FAN_PWM_CONTROLLER       1
++#define FAN_PWM_CHANNEL          3
++#define FAN_PWM_PERIOD_NS        41566
++
++#define FAN_SPEED_MAX            255
++#define FAN_POLL_INTERVAL_SEC    1
++#define FAN_HYSTERESIS_MC        5000 // milli-Celsius
++#define FAN_MAX_FAILED_READINGS  3
++
++typedef struct {
++  UINT32    MilliCelsius; // Temperature above which this speed is used
++  UINT32    Speed;        // Out of FAN_SPEED_MAX
++} FAN_LEVEL;
++
++STATIC CONST FAN_LEVEL  mFanLevels[] = {
++  { 0,     0   },
++  { 50000, 75  },
++  { 60000, 125 },
++  { 67500, 175 },
++  { 75000, 250 }
++};
++
++STATIC FAN_SETTINGS_VARSTORE_DATA  mFanSettings = {
++  .Mode       = FAN_SETTINGS_MODE_DEFAULT,
++  .FixedSpeed = FAN_SETTINGS_FIXED_SPEED_DEFAULT,
++  .OsSpeed    = FAN_SETTINGS_OS_SPEED_DEFAULT
++};
++
++STATIC RASPBERRY_PI_FIRMWARE_PROTOCOL  *mFirmware;
++STATIC VOID                            *mRp1BusRegistration;
++STATIC EFI_PHYSICAL_ADDRESS            mRp1Base;
++STATIC UINT32                          mFanSpeed = MAX_UINT32;
++STATIC UINTN                           mFanLevel;
++STATIC UINTN                           mFailedReadings;
++
++/**
++  Set the speed of the fan, out of FAN_SPEED_MAX.
++**/
++STATIC
++VOID
++SetFanSpeed (
++  IN UINT32  Speed
++  )
++{
++  EFI_STATUS  Status;
++
++  if (Speed == mFanSpeed) {
++    return;
++  }
++
++  Status = Rp1PwmStart (
++             mRp1Base,
++             FAN_PWM_CONTROLLER,
++             FAN_PWM_CHANNEL,
++             FAN_PWM_PERIOD_NS,
++             (UINT64)FAN_PWM_PERIOD_NS * Speed / FAN_SPEED_MAX,
++             TRUE
++             );
++  ASSERT_EFI_ERROR (Status);
++
++  mFanSpeed = Speed;
++}
++
++/**
++  Set the speed of the fan, in percent.
++**/
++STATIC
++VOID
++SetFanSpeedPercent (
++  IN UINT8  Percent
++  )
++{
++  SetFanSpeed ((UINT32)MIN (Percent, 100) * FAN_SPEED_MAX / 100);
++}
++
++/**
++  Adjust the fan to the current temperature.
++**/
++STATIC
++VOID
++UpdateFan (
++  VOID
++  )
++{
++  EFI_STATUS  Status;
++  UINT32      MilliCelsius;
++
++  if (mFanSettings.Mode == FAN_MODE_FIXED) {
++    SetFanSpeedPercent (mFanSettings.FixedSpeed);
++    return;
++  }
++
++  Status = mFirmware->GetTemperature (&MilliCelsius);
++  if (EFI_ERROR (Status)) {
++    //
++    // A reading fails if the timer interrupts another firmware call, so don't
++    // worry before it has failed several times in a row.
++    //
++    if (mFailedReadings < FAN_MAX_FAILED_READINGS) {
++      mFailedReadings++;
++    } else {
++      SetFanSpeed (FAN_SPEED_MAX);
++    }
++
++    return;
++  }
++
++  mFailedReadings = 0;
++
++  while ((mFanLevel < ARRAY_SIZE (mFanLevels) - 1) &&
++         (MilliCelsius >= mFanLevels[mFanLevel + 1].MilliCelsius))
++  {
++    mFanLevel++;
++  }
++
++  while ((mFanLevel > 0) &&
++         (MilliCelsius + FAN_HYSTERESIS_MC < mFanLevels[mFanLevel].MilliCelsius))
++  {
++    mFanLevel--;
++  }
++
++  SetFanSpeed (mFanLevels[mFanLevel].Speed);
++}
++
++STATIC
++VOID
++EFIAPI
++OnFanTimer (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  if (mRp1Base != 0) {
++    UpdateFan ();
++  }
++}
++
++/**
++  Hand the fan over to the OS. Unless it has a driver for the fan, it stays at
++  the speed that is set here.
++**/
++STATIC
++VOID
++EFIAPI
++OnFanExitBootServices (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  if (mRp1Base != 0) {
++    SetFanSpeedPercent (mFanSettings.OsSpeed);
++  }
++}
++
++STATIC
++VOID
++EFIAPI
++OnRp1BusInstalled (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  EFI_STATUS        Status;
++  RP1_BUS_PROTOCOL  *Rp1Bus;
++
++  Status = gBS->LocateProtocol (&gRp1BusProtocolGuid, mRp1BusRegistration, (VOID **)&Rp1Bus);
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  mRp1Base  = Rp1Bus->GetPeripheralBase (Rp1Bus);
++  mFanSpeed = MAX_UINT32;
++
++  //
++  // Have a valid signal before connecting it to the pin.
++  //
++  SetFanSpeed (mFanLevels[mFanLevel].Speed);
++  UpdateFan ();
++
++  Rp1GpioSetPull (mRp1Base, FAN_GPIO, Rp1GpioPullDown);
++  Rp1GpioSetFunction (mRp1Base, FAN_GPIO, RP1_GPIO_FUNCTION_ALT0);
++}
++
++VOID
++EFIAPI
++SetupFan (
++  VOID
++  )
++{
++  EFI_STATUS  Status;
++  EFI_EVENT   Event;
++
++  Status = gBS->LocateProtocol (&gRaspberryPiFirmwareProtocolGuid, NULL, (VOID **)&mFirmware);
++  if (EFI_ERROR (Status)) {
++    ASSERT_EFI_ERROR (Status);
++    return;
++  }
++
++  Status = gBS->CreateEvent (
++                  EVT_TIMER | EVT_NOTIFY_SIGNAL,
++                  TPL_CALLBACK,
++                  OnFanTimer,
++                  NULL,
++                  &Event
++                  );
++  if (!EFI_ERROR (Status)) {
++    Status = gBS->SetTimer (Event, TimerPeriodic, EFI_TIMER_PERIOD_SECONDS (FAN_POLL_INTERVAL_SEC));
++  }
++
++  ASSERT_EFI_ERROR (Status);
++
++  Status = gBS->CreateEventEx (
++                  EVT_NOTIFY_SIGNAL,
++                  TPL_CALLBACK,
++                  OnFanExitBootServices,
++                  NULL,
++                  &gEfiEventExitBootServicesGuid,
++                  &Event
++                  );
++  ASSERT_EFI_ERROR (Status);
++
++  //
++  // RP1 is behind PCIe, so it isn't available yet.
++  //
++  Event = EfiCreateProtocolNotifyEvent (
++            &gRp1BusProtocolGuid,
++            TPL_CALLBACK,
++            OnRp1BusInstalled,
++            NULL,
++            &mRp1BusRegistration
++            );
++  ASSERT (Event != NULL);
++}
++
++VOID
++EFIAPI
++SetupFanVariables (
++  VOID
++  )
++{
++  EFI_STATUS                  Status;
++  UINTN                       Size;
++  FAN_SETTINGS_VARSTORE_DATA  Settings;
++
++  Size   = sizeof (Settings);
++  Status = gRT->GetVariable (
++                  L"FanSettings",
++                  &gRpiPlatformFormSetGuid,
++                  NULL,
++                  &Size,
++                  &Settings
++                  );
++  if (!EFI_ERROR (Status) && (Size == sizeof (Settings))) {
++    mFanSettings = Settings;
++    return;
++  }
++
++  Status = gRT->SetVariable (
++                  L"FanSettings",
++                  &gRpiPlatformFormSetGuid,
++                  EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
++                  sizeof (mFanSettings),
++                  &mFanSettings
++                  );
++  ASSERT_EFI_ERROR (Status);
++}
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Fan.h b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Fan.h
+new file mode 100644
+index 0000000..3baf339
+--- /dev/null
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Fan.h
+@@ -0,0 +1,34 @@
++/** @file
++ *
++ *  Cooling fan control.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#ifndef __RPI_PLATFORM_FAN_H__
++#define __RPI_PLATFORM_FAN_H__
++
++#include <RpiPlatformVarStoreData.h>
++
++#define FAN_SETTINGS_MODE_DEFAULT         FAN_MODE_AUTO
++#define FAN_SETTINGS_FIXED_SPEED_DEFAULT  50
++#define FAN_SETTINGS_OS_SPEED_DEFAULT     100
++
++#ifndef VFRCOMPILE
++
++VOID
++EFIAPI
++SetupFan (
++  VOID
++  );
++
++VOID
++EFIAPI
++SetupFanVariables (
++  VOID
++  );
++
++#endif // VFRCOMPILE
++
++#endif // __RPI_PLATFORM_FAN_H__
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.c b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.c
+index dab20b8..13395d9 100644
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.c
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.c
+@@ -16,6 +16,7 @@
+ #include <Library/UefiBootServicesTableLib.h>
+ 
+ #include "ConfigTable.h"
++#include "Fan.h"
+ #include "Peripherals.h"
+ 
+ UINT32 mBoardRevisionCode;
+@@ -96,6 +97,7 @@ SetupVariables (
+ {
+   SetupConfigTableVariables ();
+   SetupPeripheralVariables ();
++  SetupFanVariables ();
+ }
+ 
+ STATIC
+@@ -131,6 +133,7 @@ RpiPlatformDxeEntryPoint (
+   ApplyVariables ();
+ 
+   SetupPeripherals ();
++  SetupFan ();
+ 
+   Status = InstallHiiPages ();
+   if (EFI_ERROR (Status)) {
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.inf b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.inf
+index 998e91d..400aa5a 100644
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.inf
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.inf
+@@ -19,6 +19,7 @@
+   RpiPlatformDxeHii.uni
+   RpiPlatformDxeHii.vfr
+   ConfigTable.c
++  Fan.c
+   Peripherals.c
+ 
+ [Packages]
+@@ -44,6 +45,8 @@
+   HiiLib
+   MemoryAllocationLib
+   PeCoffGetEntryPointLib
++  Rp1GpioLib
++  Rp1PwmLib
+   UefiLib
+   UefiBootServicesTableLib
+   UefiRuntimeServicesTableLib
+@@ -52,6 +55,7 @@
+ [Guids]
+   gEfiAcpi20TableGuid
+   gRpiPlatformFormSetGuid
++  gEfiEventExitBootServicesGuid
+   gEfiEventReadyToBootGuid
+ 
+ [Protocols]
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.uni b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.uni
+index 0d29271..a4b8a6d 100644
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.uni
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.uni
+@@ -86,3 +86,23 @@
+ #string STR_PCIE_LINK_SPEED_GEN1                           #language en-US "Gen 1 (2.5 GT/s)"
+ #string STR_PCIE_LINK_SPEED_GEN2                           #language en-US "Gen 2 (5 GT/s)"
+ #string STR_PCIE_LINK_SPEED_GEN3                           #language en-US "Gen 3 (8 GT/s)"
++
++/*
++ * Cooling fan configuration
++ */
++#string STR_FAN_FORM_TITLE                                 #language en-US "Cooling Fan"
++#string STR_FAN_FORM_HELP                                  #language en-US "Configure the speed of the fan."
++
++#string STR_FAN_MODE_PROMPT                                #language en-US "Fan Control"
++#string STR_FAN_MODE_HELP                                  #language en-US "Choose how the fan is controlled until the OS boots.\n\n"
++                                                                           "Auto - the speed follows the SoC temperature. The fan is off below 50 C.\n\n"
++                                                                           "Fixed Speed - the fan runs at a constant speed."
++#string STR_FAN_MODE_FIXED                                 #language en-US "Fixed Speed"
++
++#string STR_FAN_FIXED_SPEED_PROMPT                         #language en-US "Fan Speed (%)"
++#string STR_FAN_FIXED_SPEED_HELP                           #language en-US "Choose the speed of the fan, in percent."
++
++#string STR_FAN_OS_SPEED_PROMPT                            #language en-US "Fan Speed in OS (%)"
++#string STR_FAN_OS_SPEED_HELP                              #language en-US "Choose the speed that the fan is left at when the OS boots, in percent.\n\n"
++                                                                           "In Device Tree mode, Linux has its own driver that takes over the fan.\n\n"
++                                                                           "In ACPI mode, the OS doesn't control the fan, so it stays at this speed. Lower it only if the cooling is still sufficient under full load."
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.vfr b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.vfr
+index 71b4321..0f31d9d 100644
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.vfr
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.vfr
+@@ -13,6 +13,7 @@
+ #include <ConfigVars.h>
+ 
+ #include "ConfigTable.h"
++#include "Fan.h"
+ #include "Peripherals.h"
+ 
+ formset
+@@ -51,6 +52,11 @@ formset
+       name  = Pcie1Settings,
+       guid  = RPI_PLATFORM_FORMSET_GUID;
+ 
++    efivarstore FAN_SETTINGS_VARSTORE_DATA,
++      attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
++      name  = FanSettings,
++      guid  = RPI_PLATFORM_FORMSET_GUID;
++
+     form formid = 1,
+       title  = STRING_TOKEN(STR_FORM_SET_TITLE);
+ 
+@@ -64,6 +70,10 @@ formset
+       goto 0x1001,
+         prompt = STRING_TOKEN(STR_PCIE_FORM_TITLE),
+         help = STRING_TOKEN(STR_PCIE_FORM_HELP);
++
++      goto 0x1002,
++        prompt = STRING_TOKEN(STR_FAN_FORM_TITLE),
++        help = STRING_TOKEN(STR_FAN_FORM_HELP);
+     endform;
+ 
+     form formid = 0x1000,
+@@ -151,4 +161,39 @@ formset
+           option text = STRING_TOKEN(STR_PCIE_LINK_SPEED_GEN3), value = 3, flags = 0;
+         endoneof;
+     endform;
++
++    form formid = 0x1002,
++        title  = STRING_TOKEN(STR_FAN_FORM_TITLE);
++
++        oneof varid = FanSettings.Mode,
++          prompt      = STRING_TOKEN(STR_FAN_MODE_PROMPT),
++          help        = STRING_TOKEN(STR_FAN_MODE_HELP),
++          flags       = NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
++          default     = FAN_SETTINGS_MODE_DEFAULT,
++          option text = STRING_TOKEN(STR_AUTO), value = FAN_MODE_AUTO, flags = 0;
++          option text = STRING_TOKEN(STR_FAN_MODE_FIXED), value = FAN_MODE_FIXED, flags = 0;
++        endoneof;
++
++        suppressif NOT ideqval FanSettings.Mode == FAN_MODE_FIXED;
++          numeric varid = FanSettings.FixedSpeed,
++            prompt  = STRING_TOKEN(STR_FAN_FIXED_SPEED_PROMPT),
++            help    = STRING_TOKEN(STR_FAN_FIXED_SPEED_HELP),
++            flags   = DISPLAY_UINT_DEC | NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
++            minimum = 0,
++            maximum = 100,
++            step    = 5,
++            default = FAN_SETTINGS_FIXED_SPEED_DEFAULT,
++          endnumeric;
++        endif;
++
++        numeric varid = FanSettings.OsSpeed,
++          prompt  = STRING_TOKEN(STR_FAN_OS_SPEED_PROMPT),
++          help    = STRING_TOKEN(STR_FAN_OS_SPEED_HELP),
++          flags   = DISPLAY_UINT_DEC | NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
++          minimum = 0,
++          maximum = 100,
++          step    = 5,
++          default = FAN_SETTINGS_OS_SPEED_DEFAULT,
++        endnumeric;
++    endform;
+ endformset;
+diff --git a/Platform/RaspberryPi/RPi5/Include/RpiPlatformVarStoreData.h b/Platform/RaspberryPi/RPi5/Include/RpiPlatformVarStoreData.h
+index 5b9bad5..60bd67f 100644
+--- a/Platform/RaspberryPi/RPi5/Include/RpiPlatformVarStoreData.h
++++ b/Platform/RaspberryPi/RPi5/Include/RpiPlatformVarStoreData.h
+@@ -32,4 +32,12 @@ typedef struct {
+   UINT32 Value;
+ } ACPI_PCIE_32_BIT_BAR_SPACE_SIZE_MB_VARSTORE_DATA;
+ 
++#define FAN_MODE_AUTO                               0
++#define FAN_MODE_FIXED                              1
++typedef struct {
++  UINT8 Mode;
++  UINT8 FixedSpeed; // Percent
++  UINT8 OsSpeed;    // Percent
++} FAN_SETTINGS_VARSTORE_DATA;
++
+ #endif // __RPI_PLATFORM_VARSTORE_DATA_H__
+-- 
+2.43.0
+

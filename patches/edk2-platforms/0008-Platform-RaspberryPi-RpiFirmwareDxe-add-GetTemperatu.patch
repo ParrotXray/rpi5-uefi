@@ -1,0 +1,122 @@
+From 85f4727b6f3e401e73ac6c07c31547231e85807c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 01:08:36 +0000
+Subject: [PATCH 08/10] Platform/RaspberryPi: RpiFirmwareDxe: add
+ GetTemperature
+
+Get the SoC temperature from the VPU firmware, in milli-Celsius.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01637Dg6UwDvVRehiofm12hX
+---
+ .../Drivers/RpiFirmwareDxe/RpiFirmwareDxe.c   | 61 +++++++++++++++++++
+ .../Include/Protocol/RpiFirmware.h            |  7 +++
+ 2 files changed, 68 insertions(+)
+
+diff --git a/Platform/RaspberryPi/Drivers/RpiFirmwareDxe/RpiFirmwareDxe.c b/Platform/RaspberryPi/Drivers/RpiFirmwareDxe/RpiFirmwareDxe.c
+index 64db650..d3ec60e 100644
+--- a/Platform/RaspberryPi/Drivers/RpiFirmwareDxe/RpiFirmwareDxe.c
++++ b/Platform/RaspberryPi/Drivers/RpiFirmwareDxe/RpiFirmwareDxe.c
+@@ -1454,6 +1454,66 @@ RpiFirmwareSetRtc (
+   return Status;
+ }
+ 
++#pragma pack()
++typedef struct {
++  UINT32                    TemperatureId;
++  UINT32                    MilliCelsius;
++} RPI_FW_TEMPERATURE_TAG;
++
++typedef struct {
++  RPI_FW_BUFFER_HEAD        BufferHead;
++  RPI_FW_TAG_HEAD           TagHead;
++  RPI_FW_TEMPERATURE_TAG    TagBody;
++  UINT32                    EndTag;
++} RPI_FW_GET_TEMPERATURE_CMD;
++#pragma pack()
++
++STATIC
++EFI_STATUS
++EFIAPI
++RpiFirmwareGetTemperature (
++  OUT  UINT32                     *MilliCelsius
++  )
++{
++  RPI_FW_GET_TEMPERATURE_CMD   *Cmd;
++  EFI_STATUS                   Status;
++  UINT32                       Result;
++
++  if (!AcquireSpinLockOrFail (&mMailboxLock)) {
++    //
++    // This is polled from a timer, so it can interrupt another transaction.
++    //
++    return EFI_NOT_READY;
++  }
++
++  Cmd = mDmaBuffer;
++  ZeroMem (Cmd, sizeof (*Cmd));
++
++  Cmd->BufferHead.BufferSize  = sizeof (*Cmd);
++  Cmd->BufferHead.Response    = 0;
++  Cmd->TagHead.TagId          = RPI_MBOX_GET_TEMPERATURE;
++  Cmd->TagHead.TagSize        = sizeof (Cmd->TagBody);
++  Cmd->TagHead.TagValueSize   = 0;
++  Cmd->TagBody.TemperatureId  = 0;
++  Cmd->EndTag                 = 0;
++
++  Status = MailboxTransaction (Cmd->BufferHead.BufferSize, RPI_MBOX_VC_CHANNEL, &Result);
++
++  if (EFI_ERROR (Status) ||
++      Cmd->BufferHead.Response != RPI_MBOX_RESP_SUCCESS) {
++    DEBUG ((DEBUG_ERROR,
++      "%a: mailbox  transaction error: Status == %r, Response == 0x%x\n",
++      __FUNCTION__, Status, Cmd->BufferHead.Response));
++    Status = EFI_DEVICE_ERROR;
++  } else {
++    *MilliCelsius = Cmd->TagBody.MilliCelsius;
++  }
++
++  ReleaseSpinLock (&mMailboxLock);
++
++  return Status;
++}
++
+ STATIC RASPBERRY_PI_FIRMWARE_PROTOCOL mRpiFirmwareProtocol = {
+   RpiFirmwareSetPowerState,
+   RpiFirmwareGetMacAddress,
+@@ -1477,6 +1537,7 @@ STATIC RASPBERRY_PI_FIRMWARE_PROTOCOL mRpiFirmwareProtocol = {
+   RpiFirmwareNotifyGpioSetCfg,
+   RpiFirmwareGetRtc,
+   RpiFirmwareSetRtc,
++  RpiFirmwareGetTemperature,
+ };
+ 
+ STATIC
+diff --git a/Platform/RaspberryPi/Include/Protocol/RpiFirmware.h b/Platform/RaspberryPi/Include/Protocol/RpiFirmware.h
+index 92ab7f8..034d7db 100644
+--- a/Platform/RaspberryPi/Include/Protocol/RpiFirmware.h
++++ b/Platform/RaspberryPi/Include/Protocol/RpiFirmware.h
+@@ -167,6 +167,12 @@ EFI_STATUS
+   IN   UINT32                     Value
+   );
+ 
++typedef
++EFI_STATUS
++(EFIAPI *GET_TEMPERATURE) (
++  OUT  UINT32                     *MilliCelsius
++  );
++
+ typedef struct {
+   SET_POWER_STATE        SetPowerState;
+   GET_MAC_ADDRESS        GetMacAddress;
+@@ -190,6 +196,7 @@ typedef struct {
+   GPIO_SET_CFG           SetGpioConfig;
+   GET_RTC                GetRtc;
+   SET_RTC                SetRtc;
++  GET_TEMPERATURE        GetTemperature;
+ } RASPBERRY_PI_FIRMWARE_PROTOCOL;
+ 
+ extern EFI_GUID gRaspberryPiFirmwareProtocolGuid;
+-- 
+2.43.0
+
