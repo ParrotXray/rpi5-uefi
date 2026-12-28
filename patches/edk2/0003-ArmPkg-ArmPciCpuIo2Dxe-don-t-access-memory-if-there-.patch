@@ -1,0 +1,90 @@
+From 11318d552e45ccda53f27bcc57cfee8b5eb8076b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 02:34:53 +0000
+Subject: [PATCH] ArmPkg/ArmPciCpuIo2Dxe: don't access memory if there is no
+ I/O window
+
+Without an I/O window, PcdPciIoTranslation is 0, so port accesses went to the
+first 64 KB of memory. That's TF-A on the Raspberry Pi 5, and x86-64 option ROMs
+can access ports directly, e.g. port 0x80 for delays. Behave like a bus where no
+device responds if PcdPciIoSize is 0: ignore writes, and read all ones.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01637Dg6UwDvVRehiofm12hX
+---
+ .../Drivers/ArmPciCpuIo2Dxe/ArmPciCpuIo2Dxe.c | 25 +++++++++++++++++++
+ .../ArmPciCpuIo2Dxe/ArmPciCpuIo2Dxe.inf       |  2 ++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/ArmPkg/Drivers/ArmPciCpuIo2Dxe/ArmPciCpuIo2Dxe.c b/ArmPkg/Drivers/ArmPciCpuIo2Dxe/ArmPciCpuIo2Dxe.c
+index 5a2866c..3c9ff7b 100644
+--- a/ArmPkg/Drivers/ArmPciCpuIo2Dxe/ArmPciCpuIo2Dxe.c
++++ b/ArmPkg/Drivers/ArmPciCpuIo2Dxe/ArmPciCpuIo2Dxe.c
+@@ -13,6 +13,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include <Protocol/CpuIo2.h>
+ 
+ #include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/IoLib.h>
+ #include <Library/PcdLib.h>
+@@ -402,6 +403,22 @@ CpuIoServiceRead (
+     return Status;
+   }
+ 
++  //
++  // If there is no I/O window, the translated address would be some unrelated
++  // memory. Do the same as a bus where no device responds instead.
++  //
++  if (PcdGet64 (PcdPciIoSize) == 0) {
++    //
++    // The FIFO widths read to the whole buffer, the fill widths to one item.
++    //
++    if ((Width >= EfiCpuIoWidthFillUint8) && (Width <= EfiCpuIoWidthFillUint64)) {
++      Count = 1;
++    }
++
++    SetMem (Buffer, Count * mInStride[Width & 0x03], 0xFF);
++    return EFI_SUCCESS;
++  }
++
+   Address += PcdGet64 (PcdPciIoTranslation);
+ 
+   //
+@@ -488,6 +505,14 @@ CpuIoServiceWrite (
+     return Status;
+   }
+ 
++  //
++  // If there is no I/O window, the translated address would be some unrelated
++  // memory. Do the same as a bus where no device responds instead.
++  //
++  if (PcdGet64 (PcdPciIoSize) == 0) {
++    return EFI_SUCCESS;
++  }
++
+   Address += PcdGet64 (PcdPciIoTranslation);
+ 
+   //
+diff --git a/ArmPkg/Drivers/ArmPciCpuIo2Dxe/ArmPciCpuIo2Dxe.inf b/ArmPkg/Drivers/ArmPciCpuIo2Dxe/ArmPciCpuIo2Dxe.inf
+index 9339c2b..636780e 100644
+--- a/ArmPkg/Drivers/ArmPciCpuIo2Dxe/ArmPciCpuIo2Dxe.inf
++++ b/ArmPkg/Drivers/ArmPciCpuIo2Dxe/ArmPciCpuIo2Dxe.inf
+@@ -32,12 +32,14 @@
+ [LibraryClasses]
+   UefiDriverEntryPoint
+   BaseLib
++  BaseMemoryLib
+   DebugLib
+   IoLib
+   PcdLib
+   UefiBootServicesTableLib
+ 
+ [Pcd]
++  gArmTokenSpaceGuid.PcdPciIoSize
+   gEfiMdePkgTokenSpaceGuid.PcdPciIoTranslation
+ 
+ [Protocols]
+-- 
+2.43.0
+

@@ -74,6 +74,13 @@ By default, the fan follows the SoC temperature while in UEFI: it's off below 50
 
 When the OS boots, the fan is left running at `Fan Speed in OS`, which is 100% by default. In Device Tree mode, the fan driver of the RPi kernel then takes over. In ACPI mode nothing controls the fan, so it stays at that speed. If you lower it, make sure that the cooling is still sufficient under full load.
 
+## x86-64 (AMD64) emulation
+UEFI programs made for x86-64 PCs can be run, for example from the UEFI Shell. This also applies to the drivers in the option ROMs of PCI Express cards, which most cards only have for x86-64: a network card may be used to boot from the network, or a graphics card to show the UEFI menus.
+
+This only works in UEFI, so x86-64 operating systems can't be booted. To run x86-64 applications, use the emulation of an ARM64 OS: it's included in Windows 11, and there are Box64 and FEX for Linux.
+
+It has been tested in an emulator with the option ROMs of two network cards, but not on a Raspberry Pi 5 and not with graphics cards. If a card causes problems at startup, remove it, and disable the emulation in `Device Manager`->`Raspberry Pi Configuration`->`x86-64 (AMD64) Emulation`.
+
 ## Ethernet
 The Ethernet port can be used within UEFI, for example to boot from the network. It isn't exposed to the OS in ACPI mode.
 
@@ -169,5 +176,7 @@ It needs the `dosfstools`, `fdisk` and `mtools` packages. The `Test image` workf
 Most files are licensed under the default EDK2 license, [BSD-2-Clause-Patent](https://github.com/tianocore/edk2/blob/master/License.txt).
 
 The Chinese and Japanese characters are from [GNU Unifont](https://unifoundry.com/unifont/), which is licensed under the [SIL Open Font License 1.1](https://openfontlicense.org).
+
+The x86-64 emulator is a binary from [edk2-non-osi](https://github.com/tianocore/edk2-non-osi/tree/master/Emulator/X86EmulatorDxe), licensed under the [GNU LGPL 2.1](https://github.com/tianocore/edk2-non-osi/blob/master/Emulator/X86EmulatorDxe/LICENSE). Its source code is [X86EmulatorPkg](https://github.com/ardbiesheuvel/X86EmulatorPkg), commit `5f4deb30eb935f9004b93d97712cc3ac3ae1ca97`.
 
 For TF-A, see: <https://github.com/ARM-software/arm-trusted-firmware/blob/master/docs/license.rst>
