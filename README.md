@@ -134,9 +134,12 @@ This process assumes a Linux machine. On Windows, use WSL.
 
 2. Clone the repository:
    ```bash
-   git clone --recurse-submodules https://github.com/worproject/rpi5-uefi.git
+   git clone https://github.com/worproject/rpi5-uefi.git
    cd rpi5-uefi
+   git submodule update --init
+   git -C edk2 -c submodule.UnitTestFrameworkPkg/Library/SubhookLib/subhook.update=none submodule update --init
    ```
+   **Note:** `--recurse-submodules` doesn't work, because the repository of the `subhook` submodule of EDK2 is gone. The last command skips it, as it's only used by unit tests.
 
 3. Build the image:
    ```bash

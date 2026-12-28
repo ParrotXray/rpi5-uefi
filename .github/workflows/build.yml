@@ -31,7 +31,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          submodules: recursive
+          submodules: true
+
+      # Not recursive, as the repository of edk2's subhook submodule is gone.
+      # It is only used by unit tests, and so are the submodules of the others.
+      - name: Checkout EDK2 submodules
+        shell: bash
+        run: |
+          git -C edk2 \
+              -c submodule.UnitTestFrameworkPkg/Library/SubhookLib/subhook.update=none \
+              submodule update --init --depth 1
 
       - name: Install dependencies
         shell: bash
@@ -47,7 +56,8 @@ jobs:
           gcc-aarch64-linux-gnu \
           libc6-dev-arm64-cross \
           python3 \
-          python3-pyelftools
+          python3-pyelftools \
+          uuid-dev
 
       - name: Get version tag
         id: get_version_tag
