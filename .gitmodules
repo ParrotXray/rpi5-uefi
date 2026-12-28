@@ -14,3 +14,9 @@
 	path = edk2-non-osi
 	url = https://github.com/tianocore/edk2-non-osi.git
 	branch = master
+[submodule "MultiArchUefiPkg"]
+	path = MultiArchUefiPkg
+	url = https://gitlab.com/riseproject/fw/MultiArchUefiPkg.git
+[submodule "unicorn"]
+	path = unicorn
+	url = https://gitlab.com/riseproject/fw/unicorn-for-efi.git

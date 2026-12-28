@@ -1,0 +1,81 @@
+From d3e8db7d9346085cec4c94cdd2b599a2b825b7e7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 03:06:47 +0000
+Subject: [PATCH] Platform/RaspberryPi/RPi5: use MultiArchUefiPkg for x86-64
+ emulation
+
+X86EmulatorDxe crashes if several programs are run, and doesn't support programs
+that modify their own code. Replace it with its successor, which is maintained.
+
+It's built separately, so take the path of the binary from the command line.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01637Dg6UwDvVRehiofm12hX
+---
+ .../RPi5/Drivers/RpiPlatformDxe/X86Emulator.c      |  7 ++++---
+ Platform/RaspberryPi/RPi5/RPi5.dsc                 |  1 +
+ Platform/RaspberryPi/RPi5/RPi5.fdf                 | 14 +++++++++-----
+ 3 files changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/X86Emulator.c b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/X86Emulator.c
+index 612e9c4..1f57fc5 100644
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/X86Emulator.c
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/X86Emulator.c
+@@ -2,9 +2,10 @@
+  *
+  *  x86-64 emulation.
+  *
+- *  X86EmulatorDxe lets the firmware run UEFI programs and option ROMs made for
+- *  x86-64. RPi5.fdf makes it depend on gRpi5X86EmulatorEnabledProtocolGuid, so
+- *  that it's only loaded if it's enabled in the setup menu.
++ *  EmulatorDxe of MultiArchUefiPkg lets the firmware run UEFI programs and option
++ *  ROMs made for x86-64. RPi5.fdf makes it depend on
++ *  gRpi5X86EmulatorEnabledProtocolGuid, so that it's only loaded if it's enabled
++ *  in the setup menu.
+  *
+  *  Copyright (c) 2026, rpi5-uefi contributors. All rights reserved.
+  *
+diff --git a/Platform/RaspberryPi/RPi5/RPi5.dsc b/Platform/RaspberryPi/RPi5/RPi5.dsc
+index 6eeefec..e75a0e9 100644
+--- a/Platform/RaspberryPi/RPi5/RPi5.dsc
++++ b/Platform/RaspberryPi/RPi5/RPi5.dsc
+@@ -575,6 +575,7 @@
+       RealTimeClockLib|Platform/RaspberryPi/Library/RpiRtcLib/RpiRtcLib.inf
+   }
+   EmbeddedPkg/MetronomeDxe/MetronomeDxe.inf
++  MdeModulePkg/Universal/TimestampDxe/TimestampDxe.inf
+ 
+   MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
+   MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
+diff --git a/Platform/RaspberryPi/RPi5/RPi5.fdf b/Platform/RaspberryPi/RPi5/RPi5.fdf
+index 80c97c6..744530b 100644
+--- a/Platform/RaspberryPi/RPi5/RPi5.fdf
++++ b/Platform/RaspberryPi/RPi5/RPi5.fdf
+@@ -221,15 +221,19 @@ READ_LOCK_STATUS   = TRUE
+   INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+   INF MdeModulePkg/Universal/EbcDxe/EbcDxe.inf
+ 
++!ifdef X86_EMULATOR_BUILD_ARTIFACTS
+   #
+-  # x86-64 emulator. This is Emulator/X86EmulatorDxe/X86EmulatorDxe.inf, but it's
+-  # only loaded if RpiPlatformDxe installs the last protocol.
++  # x86-64 emulator, from MultiArchUefiPkg. It's built separately, as Unicorn needs
++  # its own compiler options. It depends on the protocols that it uses, and on the
++  # last one, which RpiPlatformDxe only installs if it's enabled.
+   #
++  INF MdeModulePkg/Universal/TimestampDxe/TimestampDxe.inf
+   FILE DRIVER = E6727A5E-CBCD-44C8-B37F-78BC3A0C16C8 {
+-    SECTION DXE_DEPEX_EXP = { gEfiCpuArchProtocolGuid AND gEfiCpuIo2ProtocolGuid AND gRpi5X86EmulatorEnabledProtocolGuid }
+-    SECTION PE32 = edk2-non-osi/Emulator/X86EmulatorDxe/X86EmulatorDxe.efi
+-    SECTION UI = "X86EmulatorDxe"
++    SECTION DXE_DEPEX_EXP = { gEfiCpuArchProtocolGuid AND gEfiCpuIo2ProtocolGuid AND gEfiSerialIoProtocolGuid AND gEfiTimestampProtocolGuid AND gRpi5X86EmulatorEnabledProtocolGuid }
++    SECTION PE32 = $(X86_EMULATOR_BUILD_ARTIFACTS)/EmulatorDxe.efi
++    SECTION UI = "EmulatorDxe"
+   }
++!endif
+ 
+   #
+   # FAT filesystem + GPT/MBR partitioning
+-- 
+2.43.0
+

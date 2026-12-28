@@ -124,6 +124,19 @@ make -C ${WORKSPACE}/edk2/BaseTools || exit
 
 source ${WORKSPACE}/edk2/edksetup.sh || exit
 
+#
+# Build the x86-64 emulator. It only depends on EDK2, not on the platform.
+#
+if [ ${MODEL} == 5 ]; then
+    build \
+        -a AARCH64 \
+        -t GCC \
+        -b ${RELEASE_TYPE} \
+        -p X86EmulatorPkg/X86Emulator.dsc \
+        || exit
+    EDK2_FLAGS+=" -D X86_EMULATOR_BUILD_ARTIFACTS=${WORKSPACE}/Build/X86Emulator/${RELEASE_TYPE}_GCC/AARCH64"
+fi
+
 build \
     -a AARCH64 \
     -t GCC \

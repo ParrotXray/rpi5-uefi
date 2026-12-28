@@ -1,0 +1,28 @@
+## @file
+#  The part of CpuExceptionHandlerLib that MultiArchUefiPkg uses. In this version
+#  of EDK2, the instance for ARM doesn't have it.
+#
+#  Copyright (c) 2026, rpi5-uefi contributors. All rights reserved.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+#
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010019
+  BASE_NAME                      = CpuExceptionHandlerLib
+  FILE_GUID                      = 7e1c8f0b-7a2f-4d43-9d1c-5a9a7d0f3c26
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = CpuExceptionHandlerLib|DXE_DRIVER
+
+[Sources]
+  CpuExceptionHandlerLib.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  DefaultExceptionHandlerLib
